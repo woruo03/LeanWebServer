@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -57,7 +58,7 @@ private:
     std::condition_variable cv_;          // 启动就绪条件变量
     std::vector<EventLoop*> eventLoops_;  // Sub-Reactor 事件循环集合
     std::vector<std::thread> threads_;    // 托管的 OS 线程句柄列表
-    bool stopped_{false};                 // 停机防重入标志
+    std::atomic<bool> stopped_{false};    // 停机防重入标志（原子，防并发双重 stop）
 };
 
 }  // namespace lean_web_server::net

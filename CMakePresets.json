@@ -14,7 +14,11 @@
             "cacheVariables": {
                 "CMAKE_CXX_COMPILER": "clang++",
                 "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-                "LEAN_WEB_SERVER_ENABLE_CCACHE": "ON"
+                "CMAKE_COLOR_DIAGNOSTICS": "ON",
+                "LEAN_WEB_SERVER_BUILD_APPS": "ON",
+                "LEAN_WEB_SERVER_ENABLE_WARNINGS": "ON",
+                "LEAN_WEB_SERVER_ENABLE_CCACHE": "ON",
+                "LEAN_WEB_SERVER_INSTALL": "ON"
             }
         },
         {
@@ -24,11 +28,8 @@
             "inherits": "base",
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Debug",
-                "LEAN_WEB_SERVER_BUILD_APPS": "ON",
                 "LEAN_WEB_SERVER_BUILD_TESTS": "ON",
-                "LEAN_WEB_SERVER_ENABLE_WARNINGS": "ON",
-                "LEAN_WEB_SERVER_WARNINGS_AS_ERRORS": "OFF",
-                "LEAN_WEB_SERVER_INSTALL": "ON"
+                "LEAN_WEB_SERVER_WARNINGS_AS_ERRORS": "OFF"
             }
         },
         {
@@ -38,10 +39,7 @@
             "inherits": "base",
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Release",
-                "LEAN_WEB_SERVER_BUILD_APPS": "ON",
-                "LEAN_WEB_SERVER_BUILD_TESTS": "OFF",
-                "LEAN_WEB_SERVER_ENABLE_WARNINGS": "ON",
-                "LEAN_WEB_SERVER_INSTALL": "ON"
+                "LEAN_WEB_SERVER_BUILD_TESTS": "OFF"
             }
         },
         {
@@ -62,10 +60,16 @@
                 "CMAKE_BUILD_TYPE": "RelWithDebInfo",
                 "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O3 -g -DNDEBUG",
                 "LEAN_WEB_SERVER_ENABLE_PROFILING": "ON",
-                "LEAN_WEB_SERVER_BUILD_APPS": "ON",
-                "LEAN_WEB_SERVER_BUILD_TESTS": "OFF",
-                "LEAN_WEB_SERVER_ENABLE_WARNINGS": "ON",
-                "LEAN_WEB_SERVER_INSTALL": "ON"
+                "LEAN_WEB_SERVER_BUILD_TESTS": "OFF"
+            }
+        },
+        {
+            "name": "tidy",
+            "displayName": "Clang-Tidy Static Analysis (Debug + Clang)",
+            "description": "Debug build with clang-tidy static analysis enabled",
+            "inherits": "dev",
+            "cacheVariables": {
+                "LEAN_WEB_SERVER_ENABLE_CLANG_TIDY": "ON"
             }
         }
     ],
@@ -85,14 +89,19 @@
         {
             "name": "perf",
             "configurePreset": "perf"
+        },
+        {
+            "name": "tidy",
+            "configurePreset": "tidy"
         }
     ],
     "testPresets": [
         {
-            "name": "dev",
-            "configurePreset": "dev",
+            "name": "test-base",
+            "hidden": true,
             "output": {
-                "outputOnFailure": true
+                "outputOnFailure": true,
+                "shortProgress": true
             },
             "execution": {
                 "noTestsAction": "error",
@@ -100,37 +109,98 @@
             }
         },
         {
-            "name": "release",
-            "configurePreset": "release",
-            "output": {
-                "outputOnFailure": true
-            },
-            "execution": {
-                "noTestsAction": "error",
-                "stopOnFailure": false
-            }
+            "name": "dev",
+            "inherits": "test-base",
+            "configurePreset": "dev"
         },
         {
             "name": "asan",
+            "inherits": "test-base",
             "configurePreset": "asan",
-            "output": {
-                "outputOnFailure": true
-            },
-            "execution": {
-                "noTestsAction": "error",
-                "stopOnFailure": false
+            "environment": {
+                "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1",
+                "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
             }
+        }
+    ],
+    "workflowPresets": [
+        {
+            "name": "dev",
+            "displayName": "Configure, build, and test (dev)",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "dev"
+                },
+                {
+                    "type": "build",
+                    "name": "dev"
+                },
+                {
+                    "type": "test",
+                    "name": "dev"
+                }
+            ]
+        },
+        {
+            "name": "asan",
+            "displayName": "Configure, build, and test (asan)",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "asan"
+                },
+                {
+                    "type": "build",
+                    "name": "asan"
+                },
+                {
+                    "type": "test",
+                    "name": "asan"
+                }
+            ]
+        },
+        {
+            "name": "release",
+            "displayName": "Configure and build (release)",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "release"
+                },
+                {
+                    "type": "build",
+                    "name": "release"
+                }
+            ]
         },
         {
             "name": "perf",
-            "configurePreset": "perf",
-            "output": {
-                "outputOnFailure": true
-            },
-            "execution": {
-                "noTestsAction": "error",
-                "stopOnFailure": false
-            }
+            "displayName": "Configure and build (perf)",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "perf"
+                },
+                {
+                    "type": "build",
+                    "name": "perf"
+                }
+            ]
+        },
+        {
+            "name": "tidy",
+            "displayName": "Configure and build (tidy)",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "tidy"
+                },
+                {
+                    "type": "build",
+                    "name": "tidy"
+                }
+            ]
         }
     ]
 }

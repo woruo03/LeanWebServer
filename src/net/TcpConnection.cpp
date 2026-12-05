@@ -60,7 +60,7 @@ void TcpConnection::connect_destroyed() {
 
 void TcpConnection::arm_timeouts() {
     refresh_idle_timeout();
-    auto guard = std::weak_ptr<TcpConnection>{shared_from_this()};
+    auto guard = weak_from_this();
     uint64_t id = conn_id_;
     lifetime_timer_id_ =
         event_loop_->run_after(std::chrono::seconds(timeout_config_.max_lifetime_sec), [guard, id] {
@@ -85,7 +85,7 @@ void TcpConnection::refresh_idle_timeout() {
         return;
     }
     if (auto* wheel = event_loop_->timer_wheel()) {
-        wheel->refresh(shared_from_this());
+        wheel->refresh(this);
     }
 }
 
@@ -302,7 +302,7 @@ void TcpConnection::force_close_in_loop() {
         handle_close();
     } else {
         set_state(State::kDisconnecting);
-        auto guard = std::weak_ptr<TcpConnection>{shared_from_this()};
+        auto guard = weak_from_this();
         uint64_t id = conn_id_;
         (void)event_loop_->run_after(std::chrono::seconds(5), [guard, id] {
             if (auto c = guard.lock()) {

@@ -49,7 +49,7 @@ public:
     void stop();
 
     /// 检查底层监听套接字是否有效创建并绑定成功
-    [[nodiscard]] bool valid() const { return accepter_->valid(); }
+    [[nodiscard]] bool valid() const { return accepter_->is_valid(); }
 
     /// 获取服务器当前生效的统一配置对象
     [[nodiscard]] const ServerConfig& config() const noexcept { return config_; }

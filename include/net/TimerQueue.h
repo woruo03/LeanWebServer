@@ -1,17 +1,18 @@
 /**
  * @file TimerQueue.h
- * @brief 单一内核 timerfd 统一驱动的高精度单调定时调度队列
+ * @brief 单一内核 timerfd 统一驱动的高性能索引 4 叉最小堆定时调度队列
  * @author woruo03
- * @date 2026-11-14
- * @version 1.0
+ * @date 2026-12-04
+ * @version 2.0
  */
 
 #pragma once
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
-#include <set>
+#include <unordered_map>
 #include <vector>
 
 #include "base/NonCopyable.h"
@@ -22,119 +23,121 @@ namespace lean_web_server::net {
 class EventLoop;
 
 /**
- * @class Timer
- * @brief 定时器实体类
- *
- * 记录单次/周期定时任务的回调函数、下一次到期时间点、周期间隔以及全局单调递增的代际序列号。
- */
-class Timer : base::NonCopyable {
-public:
-    using Callback = std::function<void()>;
-    using TimePoint = std::chrono::steady_clock::time_point;
-
-    Timer(Callback cb, TimePoint when, std::chrono::nanoseconds interval)
-        : callback_(std::move(cb)),
-          expiration_(when),
-          interval_(interval),
-          repeat_(interval.count() > 0),
-          sequence_(s_num_created.fetch_add(1, std::memory_order_relaxed)) {}
-
-    /// 执行定时器绑定的回调业务
-    void run() const { callback_(); }
-
-    /// 获取下一次到期时间戳
-    [[nodiscard]] TimePoint expiration() const { return expiration_; }
-
-    /// 是否为周期重复任务
-    [[nodiscard]] bool repeat() const { return repeat_; }
-
-    /// 获取定时器唯一全局序列号（防 ABA 撮合）
-    [[nodiscard]] int64_t sequence() const { return sequence_; }
-
-    /// 计算并更新下一次到期时间点
-    void restart(TimePoint now) {
-        if (repeat_) {
-            expiration_ = now + interval_;
-        } else {
-            expiration_ = TimePoint{};
-        }
-    }
-
-private:
-    const Callback callback_;
-    TimePoint expiration_;
-    const std::chrono::nanoseconds interval_;
-    const bool repeat_;
-    const int64_t sequence_;
-
-    static std::atomic<int64_t> s_num_created;
-};
-
-/**
  * @class TimerId
- * @brief 外部值类型定时器句柄（用于 O(log N) 安全注销）
+ * @brief 轻量级 8 字节值类型定时器句柄（纯全局唯一序列号）
  *
- * 携带 Timer* 指针与唯一的 64 位代际序列号，严格防止因原指针被复用导致的 ABA 误取消。
+ * 仅携带全局单调递增的 64 位序列号（0 保留为无效哨兵），不持有裸指针：
+ * - 句柄体积减半（8B）；
+ * - 彻底免疫内存地址复用引发的 ABA 误取消问题。
  */
 class TimerId {
 public:
     TimerId() = default;
-    TimerId(Timer* timer, int64_t seq) : timer_(timer), sequence_(seq) {}
+    explicit TimerId(uint64_t seq) noexcept : sequence_(seq) {}
 
-    /// 句柄是否有效绑定
-    [[nodiscard]] bool valid() const { return timer_ != nullptr; }
+    /// 句柄是否绑定了有效定时器序列号
+    [[nodiscard]] bool valid() const noexcept { return sequence_ != 0; }
 
-    friend class TimerQueue;
+    /// 获取全局唯一序列号
+    [[nodiscard]] uint64_t sequence() const noexcept { return sequence_; }
+
+    [[nodiscard]] bool operator==(const TimerId& other) const noexcept {
+        return sequence_ == other.sequence_;
+    }
+    [[nodiscard]] bool operator!=(const TimerId& other) const noexcept {
+        return sequence_ != other.sequence_;
+    }
 
 private:
-    Timer* timer_{nullptr};
-    int64_t sequence_{0};
+    uint64_t sequence_{0};
 };
 
 /**
  * @class TimerQueue
- * @brief 通用高精度定时器调度队列（单内核 timerfd 驱动）
+ * @brief 通用高精度定时器调度队列（单内核 timerfd + 索引 4 叉最小堆）
  *
  * 核心机制：
- * - 采用 Linux 原生 timerfd_create(CLOCK_MONOTONIC)，彻底时钟免疫，不因墙钟跳变导致雪崩；
- * - 内部以 std::set 红黑树按 TimePoint 升序组织，始终以最早到期的任务动态校准内核 timerfd；
- * - 到期时通过 EpollPoller 驱动唤醒所属 EventLoop，零额外线程开销；
- * - 支持在定时器回调内部自撤销（通过 calling_cancel_ 记录并在重置阶段安全规避）。
+ * - 采用 Linux 原生 timerfd_create(CLOCK_MONOTONIC)，免疫系统墙钟跳变；
+ * - 仅维护两个主容器：
+ *   1. `active_timers_` (`std::unordered_map<uint64_t, TimerEntry>`)：按唯一 sequence 就地存实体，
+ *      消除独立 `new Timer` 堆分配，并利用标准保证的 rehash 指针稳定性供堆直接回写下标；
+ *   2. `heap_` (`std::vector<HeapItem>`)：16 字节紧凑 4 叉最小堆，一条 64B Cache Line 可容纳 4 个
+ *      子节点，上浮/下沉零哈希查找、零指针解引用比较；
+ * - 回调期内通过 `heap_index == -1` 标记在途到期任务，`cancel()` 直接置位 `canceled`，
  */
 class TimerQueue : base::NonCopyable {
 public:
+    using Callback = std::function<void()>;
     using TimePoint = std::chrono::steady_clock::time_point;
 
     explicit TimerQueue(EventLoop* loop);
     ~TimerQueue();
 
     /// 向队列添加定时任务（跨线程自动转发至所属 loop 线程无锁执行）
-    TimerId add_timer(Timer::Callback cb, TimePoint when, std::chrono::nanoseconds interval);
+    TimerId add_timer(Callback cb, TimePoint when, std::chrono::nanoseconds interval);
 
-    /// 注销指定定时器（若未到期则从红黑树抹除并重校准 timerfd）
+    /// 注销指定定时器（O(1) 哈希定位 + O(log_4 N) 堆移除，零 timerfd 系统调用）
     void cancel(TimerId id);
 
 #ifdef LEAN_WEB_SERVER_TESTING
-    [[nodiscard]] size_t size_for_debug() const noexcept { return timers_.size(); }
+    [[nodiscard]] size_t size_for_debug() const noexcept { return active_timers_.size(); }
 #endif
 
 private:
-    using Entry = std::pair<TimePoint, Timer*>;
-    using ActiveTimer = std::pair<Timer*, int64_t>;
+    struct TimerEntry {
+        uint64_t sequence{0};
+        TimePoint expiration;
+        std::chrono::nanoseconds interval{0};
+        Callback callback;
+        int64_t heap_index{-1};  // >= 0: 在 heap_ 中的下标; -1: 本轮已到期正在回调队列中
+        bool canceled{false};
 
-    void handle_read();
-    std::vector<Entry> get_expired(TimePoint now);
-    void reset(const std::vector<Entry>& expired, TimePoint now);
-    bool insert(Timer* timer);
+        TimerEntry(uint64_t seq, Callback cb, TimePoint when, std::chrono::nanoseconds iv)
+            : sequence(seq), expiration(when), interval(iv), callback(std::move(cb)) {}
+
+        [[nodiscard]] bool repeat() const noexcept { return interval.count() > 0; }
+
+        void restart(TimePoint now) noexcept {
+            if (repeat()) {
+                expiration = now + interval;
+            } else {
+                expiration = TimePoint{};
+            }
+        }
+    };
+
+    struct HeapItem {
+        TimePoint expiration;
+        TimerEntry* entry;
+    };
+
+    static constexpr size_t k_heap_arity = 4;
+    static_assert(sizeof(HeapItem) == 16,
+                  "HeapItem must stay 16 bytes so 4 children fit in one 64B cache line");
 
     EventLoop* loop_;
     const int timer_fd_;
     Channel timerfd_channel_;
 
-    std::set<Entry> timers_;
-    std::set<ActiveTimer> active_timers_;
-    bool calling_expired_{false};
-    std::set<ActiveTimer> calling_cancel_;
+    std::unordered_map<uint64_t, TimerEntry> active_timers_;
+    std::vector<HeapItem> heap_;
+    std::vector<TimerEntry*> expired_;
+
+    bool timerfd_armed_{false};
+    TimePoint armed_expiration_;
+
+    static std::atomic<uint64_t> s_next_sequence;
+
+    void add_timer_in_loop(uint64_t seq, Callback&& cb, TimePoint when,
+                           std::chrono::nanoseconds interval);
+    void cancel_in_loop(uint64_t seq);
+    void handle_read();
+
+    void push_to_heap(TimerEntry* entry);
+    void remove_from_heap(size_t idx);
+    void sift_up(size_t idx);
+    void sift_down(size_t idx);
+    void arm_timerfd(TimePoint expiration);
 };
 
 }  // namespace lean_web_server::net

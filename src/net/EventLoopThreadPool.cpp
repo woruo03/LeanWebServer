@@ -52,10 +52,9 @@ EventLoop* EventLoopThreadPool::get_next_loop() {
 }
 
 void EventLoopThreadPool::stop() {
-    if (stopped_) {
+    if (stopped_.exchange(true)) {
         return;
     }
-    stopped_ = true;
 
     {
         std::scoped_lock<std::mutex> lock(mutex_);

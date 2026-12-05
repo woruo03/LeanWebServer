@@ -46,11 +46,11 @@ public:
     [[nodiscard]] bool is_stopped() const { return stopped_; }
 
     /// 判断底层套接字是否有效创建且绑定成功
-    [[nodiscard]] bool valid() const { return listen_fd_ >= 0; }
+    [[nodiscard]] bool is_valid() const { return listen_fd_ >= 0; }
 
     /// 开启套接字读事件监听
     void listen() {
-        if (valid()) {
+        if (is_valid()) {
             accept_channel_.enable_read();
         }
     }

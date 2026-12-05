@@ -29,3 +29,5 @@ Testing/
 
 # docs
 docs/
+perf.data
+rust_flamegraph.svg

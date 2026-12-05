@@ -23,7 +23,6 @@
 
 namespace lean_web_server::net {
 
-class Timer;
 class TimerQueue;
 class TimerId;
 struct TimeoutConfig;

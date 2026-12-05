@@ -1,9 +1,9 @@
 /**
  * @file TimerQueue.cpp
- * @brief 内核 timerfd 统一驱动的高精度定时调度队列实现
+ * @brief 内核 timerfd 驱动的索引 4 叉最小堆定时调度队列实现
  * @author woruo03
- * @date 2026-11-18
- * @version 1.0
+ * @date 2026-12-04
+ * @version 2.0
  */
 
 #include "net/TimerQueue.h"
@@ -11,15 +11,16 @@
 #include <sys/timerfd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cassert>
-#include <cstring>
+#include <cerrno>
 
 #include "base/Logger.h"
 #include "net/EventLoop.h"
 
 namespace lean_web_server::net {
 
-std::atomic<int64_t> Timer::s_num_created{0};
+std::atomic<uint64_t> TimerQueue::s_next_sequence{1};
 
 namespace {
 
@@ -39,24 +40,20 @@ struct timespec how_much_time_from_now(TimerQueue::TimePoint when) {
     ts.tv_sec = static_cast<time_t>(ns.count() / 1000000000);
     ts.tv_nsec = static_cast<long>(ns.count() % 1000000000);
     if (ts.tv_sec == 0 && ts.tv_nsec == 0) {
-        ts.tv_nsec = 1000;  // 至少 1 微秒相对时间
+        ts.tv_nsec = 1000;  // 至少 1 微秒相对时间，保证 timerfd 必然触发
     }
     return ts;
-}
-
-void reset_timerfd(int timerfd, TimerQueue::TimePoint expiration) {
-    struct itimerspec new_value{};
-    new_value.it_value = how_much_time_from_now(expiration);
-    int ret = ::timerfd_settime(timerfd, 0, &new_value, nullptr);
-    if (ret < 0) {
-        LOG_ERROR << "timerfd_settime failed: errno=" << errno;
-    }
 }
 
 }  // namespace
 
 TimerQueue::TimerQueue(EventLoop* loop)
     : loop_(loop), timer_fd_(create_timerfd()), timerfd_channel_(loop, timer_fd_) {
+    active_timers_.max_load_factor(0.75F);
+    active_timers_.reserve(64);
+    heap_.reserve(64);
+    expired_.reserve(16);
+
     timerfd_channel_.set_read_callback([this] { handle_read(); });
     timerfd_channel_.enable_read();
 }
@@ -65,59 +62,59 @@ TimerQueue::~TimerQueue() {
     timerfd_channel_.disable_all();
     timerfd_channel_.remove();
     ::close(timer_fd_);
-    for (const auto& entry : timers_) {
-        delete entry.second;
-    }
 }
 
-TimerId TimerQueue::add_timer(Timer::Callback cb, TimePoint when,
-                              std::chrono::nanoseconds interval) {
-    auto* timer = new Timer(std::move(cb), when, interval);
-    TimerId id(timer, timer->sequence());
+TimerId TimerQueue::add_timer(Callback cb, TimePoint when, std::chrono::nanoseconds interval) {
+    const uint64_t seq = s_next_sequence.fetch_add(1, std::memory_order_relaxed);
+    TimerId id(seq);
     if (loop_->is_in_loop_thread()) {
-        bool earliest_changed = insert(timer);
-        if (earliest_changed) {
-            reset_timerfd(timer_fd_, timer->expiration());
-        }
+        add_timer_in_loop(seq, std::move(cb), when, interval);
     } else {
-        loop_->run_in_loop([this, timer] {
-            bool earliest_changed = insert(timer);
-            if (earliest_changed) {
-                reset_timerfd(timer_fd_, timer->expiration());
-            }
+        loop_->run_in_loop([this, seq, cb = std::move(cb), when, interval]() mutable {
+            add_timer_in_loop(seq, std::move(cb), when, interval);
         });
     }
-
     return id;
 }
 
 void TimerQueue::cancel(TimerId id) {
-    if (id.timer_ == nullptr) {
+    if (!id.valid()) {
         return;
     }
 
     if (loop_->is_in_loop_thread()) {
-        ActiveTimer active(id.timer_, id.sequence_);
-        auto it = active_timers_.find(active);
-        if (it != active_timers_.end()) {
-            TimePoint exp = it->first->expiration();
-            size_t n = timers_.erase(Entry(exp, it->first));
-            assert(n == 1);
-            (void)n;
-            delete it->first;
-            active_timers_.erase(it);
-
-            if (!timers_.empty()) {
-                reset_timerfd(timer_fd_, timers_.begin()->first);
-            } else {
-                struct itimerspec new_value{};
-                ::timerfd_settime(timer_fd_, 0, &new_value, nullptr);
-            }
-        } else if (calling_expired_) {
-            calling_cancel_.insert(active);
-        }
+        cancel_in_loop(id.sequence());
     } else {
-        loop_->run_in_loop([this, id] { cancel(id); });
+        loop_->run_in_loop([this, seq = id.sequence()] { cancel_in_loop(seq); });
+    }
+}
+
+void TimerQueue::add_timer_in_loop(uint64_t seq, Callback&& cb, TimePoint when,
+                                   std::chrono::nanoseconds interval) {
+    auto [it, inserted] = active_timers_.try_emplace(seq, seq, std::move(cb), when, interval);
+    assert(inserted);
+    (void)inserted;
+
+    push_to_heap(&it->second);
+
+    if (!timerfd_armed_ || when < armed_expiration_) {
+        arm_timerfd(when);
+    }
+}
+
+void TimerQueue::cancel_in_loop(uint64_t seq) {
+    auto it = active_timers_.find(seq);
+    if (it == active_timers_.end()) {
+        return;
+    }
+
+    TimerEntry& entry = it->second;
+    if (entry.heap_index >= 0) {
+        remove_from_heap(static_cast<size_t>(entry.heap_index));
+        active_timers_.erase(it);
+    } else {
+        // 正在本轮 handle_read() 的回调队列中：仅打标，禁止后续执行及周期重插
+        entry.canceled = true;
     }
 }
 
@@ -128,60 +125,121 @@ void TimerQueue::handle_read() {
         LOG_ERROR << "TimerQueue::handle_read read " << n << " bytes instead of 8";
     }
 
+    // 单发 timerfd 到期触发后内核已停表
+    timerfd_armed_ = false;
+
     auto now = std::chrono::steady_clock::now();
-    std::vector<Entry> expired = get_expired(now);
-
-    calling_expired_ = true;
-    calling_cancel_.clear();
-    for (const auto& it : expired) {
-        it.second->run();
+    expired_.clear();
+    while (!heap_.empty() && heap_[0].expiration <= now) {
+        TimerEntry* entry = heap_[0].entry;
+        remove_from_heap(0);
+        expired_.push_back(entry);
     }
-    calling_expired_ = false;
 
-    reset(expired, now);
-}
-
-std::vector<TimerQueue::Entry> TimerQueue::get_expired(TimePoint now) {
-    std::vector<Entry> expired;
-    Entry sentry(now + TimePoint::duration(1), nullptr);
-    auto end = timers_.lower_bound(sentry);
-    std::copy(timers_.begin(), end, std::back_inserter(expired));
-    timers_.erase(timers_.begin(), end);
-
-    for (const auto& it : expired) {
-        ActiveTimer timer(it.second, it.second->sequence());
-        size_t n = active_timers_.erase(timer);
-        assert(n == 1);
-        (void)n;
-    }
-    return expired;
-}
-
-void TimerQueue::reset(const std::vector<Entry>& expired, TimePoint now) {
-    for (const auto& it : expired) {
-        ActiveTimer timer(it.second, it.second->sequence());
-        if (it.second->repeat() && calling_cancel_.find(timer) == calling_cancel_.end()) {
-            it.second->restart(now);
-            insert(it.second);
-        } else {
-            delete it.second;
+    // 执行到期回调（回调中可能重入 add_timer 或 cancel 同批次/其它任务）
+    for (TimerEntry* entry : expired_) {
+        if (!entry->canceled) {
+            entry->callback();
         }
     }
 
-    if (!timers_.empty()) {
-        reset_timerfd(timer_fd_, timers_.begin()->first);
+    // 复用周期任务原节点零分配重插；单次或已取消任务从索引表回收
+    for (TimerEntry* entry : expired_) {
+        if (entry->repeat() && !entry->canceled) {
+            entry->restart(now);
+            push_to_heap(entry);
+        } else {
+            active_timers_.erase(entry->sequence);
+        }
+    }
+    expired_.clear();
+
+    assert(active_timers_.size() == heap_.size());
+
+    if (!heap_.empty() && (!timerfd_armed_ || heap_[0].expiration < armed_expiration_)) {
+        arm_timerfd(heap_[0].expiration);
     }
 }
 
-bool TimerQueue::insert(Timer* timer) {
-    bool earliest_changed = false;
-    TimePoint when = timer->expiration();
-    if (timers_.empty() || when < timers_.begin()->first) {
-        earliest_changed = true;
+void TimerQueue::push_to_heap(TimerEntry* entry) {
+    size_t idx = heap_.size();
+    heap_.push_back(HeapItem{entry->expiration, entry});
+    sift_up(idx);
+}
+
+void TimerQueue::remove_from_heap(size_t idx) {
+    assert(idx < heap_.size());
+    heap_[idx].entry->heap_index = -1;
+
+    const size_t last = heap_.size() - 1;
+    if (idx == last) {
+        heap_.pop_back();
+        return;
     }
-    timers_.insert(Entry(when, timer));
-    active_timers_.insert(ActiveTimer(timer, timer->sequence()));
-    return earliest_changed;
+
+    HeapItem moved = heap_[last];
+    heap_.pop_back();
+    heap_[idx] = moved;
+    moved.entry->heap_index = static_cast<int64_t>(idx);
+
+    if (idx > 0 && moved.expiration < heap_[(idx - 1) >> 2U].expiration) {
+        sift_up(idx);
+    } else {
+        sift_down(idx);
+    }
+}
+
+void TimerQueue::sift_up(size_t idx) {
+    HeapItem item = heap_[idx];
+    while (idx > 0) {
+        size_t parent = (idx - 1) >> 2U;
+        if (heap_[parent].expiration <= item.expiration) {
+            break;
+        }
+        heap_[idx] = heap_[parent];
+        heap_[idx].entry->heap_index = static_cast<int64_t>(idx);
+        idx = parent;
+    }
+    heap_[idx] = item;
+    item.entry->heap_index = static_cast<int64_t>(idx);
+}
+
+void TimerQueue::sift_down(size_t idx) {
+    const size_t n = heap_.size();
+    HeapItem item = heap_[idx];
+    while (true) {
+        size_t first = (idx << 2U) + 1;
+        if (first >= n) {  // [0-n)
+            break;
+        }
+        size_t smallest = first;
+        const size_t last = std::min(first + k_heap_arity, n);
+        for (size_t c = first + 1; c < last; ++c) {
+            if (heap_[c].expiration < heap_[smallest].expiration) {
+                smallest = c;
+            }
+        }
+        if (item.expiration <= heap_[smallest].expiration) {
+            break;
+        }
+        heap_[idx] = heap_[smallest];
+        heap_[idx].entry->heap_index = static_cast<int64_t>(idx);
+        idx = smallest;
+    }
+    heap_[idx] = item;
+    item.entry->heap_index = static_cast<int64_t>(idx);
+}
+
+void TimerQueue::arm_timerfd(TimePoint expiration) {
+    struct itimerspec new_value{};
+    new_value.it_value = how_much_time_from_now(expiration);
+    int ret = ::timerfd_settime(timer_fd_, 0, &new_value, nullptr);
+    if (ret < 0) {
+        LOG_ERROR << "timerfd_settime failed: errno=" << errno;
+        return;
+    }
+    timerfd_armed_ = true;
+    armed_expiration_ = expiration;
 }
 
 }  // namespace lean_web_server::net
