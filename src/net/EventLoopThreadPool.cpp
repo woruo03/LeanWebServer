@@ -51,8 +51,21 @@ EventLoop* EventLoopThreadPool::get_next_loop() {
     return loop;
 }
 
+std::vector<EventLoop*> EventLoopThreadPool::loops() const {
+    std::scoped_lock<std::mutex> lock(mutex_);
+    std::vector<EventLoop*> result;
+    result.reserve(eventLoops_.size());
+    for (auto* loop : eventLoops_) {
+        if (loop != nullptr) {
+            result.push_back(loop);
+        }
+    }
+    return result;
+}
+
 void EventLoopThreadPool::stop() {
-    if (stopped_.exchange(true)) {
+    std::scoped_lock<std::mutex> stop_lock(stop_mutex_);
+    if (stopped_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
@@ -69,8 +82,11 @@ void EventLoopThreadPool::stop() {
             th.join();
         }
     }
-    threads_.clear();
-    eventLoops_.clear();
+    {
+        std::scoped_lock<std::mutex> lock(mutex_);
+        threads_.clear();
+        eventLoops_.clear();
+    }
 }
 
 }  // namespace lean_web_server::net

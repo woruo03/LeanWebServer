@@ -51,7 +51,7 @@ function(lean_add_test target src)
             Threads::Threads
             ${GTEST_MAIN_TARGET}
     )
-    target_compile_features(${target} PRIVATE cxx_std_17)
+    target_compile_features(${target} PRIVATE cxx_std_20)
     target_compile_definitions(${target} PRIVATE LEAN_WEB_SERVER_TESTING=1)
     gtest_discover_tests(${target})
 endfunction()

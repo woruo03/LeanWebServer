@@ -1,16 +1,16 @@
-# LeanWebServer — 轻量级 C++17 Web 服务器
+# LeanWebServer — 轻量级 C++20 Web 服务器
 
 <p align="center">
-  <img src="https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white" alt="C++17"/>
+  <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white" alt="C++20"/>
   <img src="https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black" alt="Linux"/>
   <img src="https://img.shields.io/badge/CMake-3.25%2B-064F8C?logo=cmake&logoColor=white" alt="CMake"/>
   <img src="https://img.shields.io/badge/build-Ninja-brightgreen" alt="Ninja"/>
-  <img src="https://img.shields.io/badge/tests-50%2F50%20passing-brightgreen" alt="Tests"/>
+  <img src="https://img.shields.io/badge/tests-62%2F62%20passing-brightgreen" alt="Tests"/>
   <img src="https://img.shields.io/badge/sanitizers-ASan%20%7C%20UBSan%20clean-success" alt="Sanitizers"/>
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 License"/>
 </p>
 
-基于 C++17 的轻量级 Linux Web 服务器。核心架构参考了 muduo 的 One Loop Per Thread 主从多 Reactor、`timerfd` 定时器与双缓冲异步日志设计，但并非照搬，而是结合 HTTP 服务场景做了多处调整：取消主线程集中连接表，将连接生命周期下沉到 Sub-Reactor 本地（Share-Nothing）；I/O 复用改用 `epoll` 边缘触发（`EPOLLET`）；同时内置了状态机流式零拷贝 HTTP 解析、散列时间轮双轨超时以及基于 `signalfd` 的优雅停机流程。
+基于 C++20 的轻量级 Linux Web 服务器。核心架构参考了 muduo 的 One Loop Per Thread 主从多 Reactor、`timerfd` 定时器与双缓冲异步日志设计，但并非照搬，而是结合 HTTP 服务场景做了多处调整：取消主线程集中连接表，将连接生命周期下沉到 Sub-Reactor 本地（Share-Nothing）；I/O 复用改用 `epoll` 边缘触发（`EPOLLET`）；同时内置了状态机流式零拷贝 HTTP 解析、散列时间轮双轨超时以及基于 `signalfd` 的优雅停机流程。
 
 工程使用 CMake + Ninja 构建，配套单元与集成测试、ASan/UBSan、编译告警、Clang-Tidy 与性能剖析配置。
 
@@ -26,11 +26,11 @@
 
 ### 2. 双轨定时器系统
 
-- **`TimerQueue`**：基于 Linux `timerfd_create(CLOCK_MONOTONIC)`，不受系统墙钟（NTP 或手工修改）跳变影响。底层以红黑树（`std::set`）维护到期时间，支持单次与周期任务，使用带代际序列号的 `TimerId` 实现 O(log N) 取消，并支持回调内安全自取消。
+- **`TimerQueue`**：基于 Linux `timerfd_create(CLOCK_MONOTONIC)`，不受系统墙钟（NTP 或手工修改）跳变影响。底层以 `unordered_map<uint64_t, TimerEntry>` 就地存储实体并配合 16 字节紧凑 4 叉最小堆维护到期时间，使用纯 8 字节全局唯一序列号 `TimerId` 实现 O(1) 哈希定位与 O(log₄ N) 即时取消（防 ABA），内核 `timerfd` 采用惰性校准使 `cancel()` 零系统调用，并安全支持回调内自取消与同批次交叉取消。
 - **`TimerWheel`**：
-  - 槽位数可配置（需为 2 的幂，默认 1024），取模以位与运算实现；
+  - 槽位数可配置（构造期自动规整为 2 的幂，默认 1024），取模以位与运算实现；
   - 向 `EventLoop` 的 `TimerQueue` 注册 1s 周期驱动，支持 O(1) 滚动续期；
-  - 同 1 秒内多次读写直接短路，避免多余的槽位迁移与弱引用追加；
+  - 裸指针热路径在同 1 秒内直接短路返回，避免多余的槽位迁移及 `shared_from_this`/`weak_from_this` 原子引用计数开销；
   - 槽位仅保存 `std::weak_ptr<TcpConnection>`，到期时核对当前游标与连接的 `last_slot`，防止已续期连接被误关；
   - 连接正常断开时清空槽位标记，`TimerQueue` 中除时间轮自身的 1s 驱动外不残留连接定时器。
 
@@ -43,9 +43,9 @@
 
 ### 4. 异步日志系统
 
-- **前端接口**：Meyers 单例门面，同时提供流式宏（`LOG_INFO`、`LOG_WARN`、`LOG_ERROR`、`LOG_FATAL`）与带 `-Wformat=2` 编译期校验的格式化宏（`LOG_FMT_*`）。
-- **双缓冲与背压**：前端使用 4KB 栈上 `FixedBuffer` 配合两位数字查表法（`k_digits`）拼装日志行；后端 `AsyncLogging` 维护 4MB 双缓冲交换，队列上限 25 块（100MB），超出时丢弃以防止突发日志引发 OOM。
-- **轮转与应急落盘**：单文件达到 64MB 或跨日时自动切分，保留最近 10 个历史文件；`init()` 之前回退输出到 `stderr`，致命错误触发 `abort()` 前调用 `emergency_flush()` 刷盘。
+- **前端单门面与源位置**：Meyers 单例门面（通过 C++20 `std::atomic<std::shared_ptr<AsyncLogging>>` 保障并发读写与生命周期切换安全），提供纯流式单门面宏（`LOG_TRACE`、`LOG_DEBUG`、`LOG_INFO`、`LOG_WARN`、`LOG_ERROR`、`LOG_FATAL`），内置 `LogMessageVoidify` 杜绝 dangling-else 陷阱并保留级别短路求值；借助 `std::source_location` 与编译期 `-ffile-prefix-map` 零开销裁剪为工程相对路径，行头紧凑统一为 `[src/net/EventLoop.cpp:72]`。
+- **零分配热路径与双缓冲背压**：前端使用免冗余清零的 4KB 栈上 `FixedBuffer`、`Timestamp::format_to` 零堆分配微秒格式化、两位数字查表法（`k_digits`）及 `<charconv>` `std::to_chars` 拼装日志行，单行超 4KB 自动截断并强制落尾 `...[truncated]\n` 避免黏行；后端 `AsyncLogging` 维护 4MB 双缓冲交换，队列上限 25 块（100MB），超出时丢弃以防止突发日志引发 OOM。
+- **轮转与崩溃排空**：单文件达到配置阈值（默认 64MB）或跨自然日时自动切分，按 `max_backup_files`（默认 10）自动清理旧日志；未初始化或停机后安全回退输出到 `stderr`；`LOG_FATAL` 触发 `abort()` 前先写 `stderr` 并同步排空全部积压缓冲与当前行，保持 `FILE*` 后端线程独占且崩溃前上下文不丢。
 
 ### 5. 优雅停机（Graceful Shutdown）
 
@@ -92,7 +92,7 @@
 │   │   ├── EventLoop.h         # 事件循环（定时器、任务队列、Sub-Reactor 自治）
 │   │   ├── EventLoopThreadPool.h # Sub-Reactor 线程池与负载均衡
 │   │   ├── TcpConnection.h     # TCP 连接四态状态机与双轨超时
-│   │   ├── TimerQueue.h        # timerfd + 红黑树定时器队列
+│   │   ├── TimerQueue.h        # timerfd + 索引 4 叉最小堆定时器队列
 │   │   └── TimerWheel.h        # 动态散列时间轮
 │   ├── http/                   # HTTP 协议层
 │   │   ├── HttpContext.h       # 流式零拷贝 HTTP 请求解析状态机
@@ -126,7 +126,7 @@
 | 项目 | 要求 |
 | :--- | :--- |
 | 操作系统 | Linux（支持 `epoll`、`timerfd`、`signalfd`、`eventfd`） |
-| C++ 编译器 | `clang++`（推荐）或 `g++`，支持 C++17 |
+| C++ 编译器 | `clang++`（推荐）或 `g++`，支持 C++20 |
 | 构建系统 | CMake ≥ 3.25，Ninja（推荐）或 Make |
 | 可选依赖 | GoogleTest（未安装时通过 FetchContent 自动拉取） |
 
@@ -152,7 +152,7 @@ curl --noproxy "*" -i http://127.0.0.1:9008/
 
 ### 2. 运行自动化测试（CTest）
 
-`dev` 预设默认开启测试，运行全部 50 个单元与集成测试：
+`dev` 预设默认开启测试，运行全部 62 个单元与集成测试：
 
 ```bash
 ctest --preset dev --output-on-failure
@@ -180,7 +180,7 @@ bash tests/scripts/run_smoke.sh ./build/dev/app/lean_web_server
 bash tests/scripts/run_shutdown.sh ./build/dev/app/lean_web_server
 
 # 3. 编译受控负载生成器并进行压力测试
-clang++ -std=c++17 -O2 tests/scripts/gen_load.cpp -o tests/scripts/gen_load -lpthread
+clang++ -std=c++20 -O2 tests/scripts/gen_load.cpp -o tests/scripts/gen_load -lpthread
 ./build/dev/app/lean_web_server -p 9008 -t 4 &
 SERVER_PID=$!
 tests/scripts/gen_load 9008 4 2   # 4 线程压测 2 秒
@@ -212,10 +212,11 @@ perf script | ./FlameGraph/stackcollapse-perf.pl | ./FlameGraph/flamegraph.pl > 
 | 测试场景 | 测试口径与构建模式 | 实测结果 | 说明 |
 | :--- | :--- | :--- | :--- |
 | HTTP 并发吞吐 | Release，15 IO 线程，`wrk -t8 -c10000 -d30s --latency`，Keep-Alive 固定轻量 HTML 响应 | **565,363 – 617,569 QPS**（三轮均值 **586,574 QPS**） | Avg 8.12–8.88 ms，P99 12.65–18.25 ms，传输 108.37–118.38 MB/s |
-| 异步日志后端吞吐 | Debug（`L_BENCH_Throughput`），4 线程并发 `AsyncLogging::append` 写入 100 万行 96B 日志并落盘 | **5,917,159 – 6,060,606 行/秒**（均值约 599 万行/秒） | 4MB 双缓冲换手，写盘脱离前端锁 |
-| 定时器吞吐 | Debug（`T9_AddCancelThroughput`），单循环 50,000 次 `run_after` + 50,000 次 `cancel` | **934,579 – 1,010,101 ops/秒** | `CLOCK_MONOTONIC` `timerfd` + 红黑树调度 |
+| 异步日志后端吞吐 | Debug（`L_BENCH_Throughput`），4 线程并发 `AsyncLogging::append` 写入 100 万行 96B 日志并落盘 | **5,235,602 – 5,747,126 行/秒**（均值约 553 万行/秒） | 4MB 双缓冲换手，写盘脱离前端锁 |
+| 异步日志端到端吞吐 | Debug（`L_BENCH_EndToEndFrontend`），4 线程并发 `LOG_INFO << ...` 完整格式化并异步落盘 100 万行 | **4,000,000 – 4,255,319 行/秒**（均值约 416 万行/秒） | 零堆分配 `Timestamp::format_to` + 免 4KB 栈清零 + `std::to_chars` |
+| 定时器吞吐 | Debug（`T9_AddCancelThroughput`），单循环 50,000 次 `run_after` + 50,000 次 `cancel` | **约 2,631,578 ops/秒**（Release 随机序 **16.1–17.4M ops/秒**） | `CLOCK_MONOTONIC` `timerfd` + 索引 4 叉最小堆 + 惰性校准 |
 | 优雅停机延迟 | Release，15 IO 线程，完成 HTTP 请求后发送 `SIGTERM` | **1.35 – 1.40 ms**（退出码 0） | 多 Reactor 并行排空，日志完整落盘 `Shutdown complete` |
-| 内存与安全检查 | `ctest --preset asan`（ASan + UBSan） | **50/50 通过** | 无内存泄漏与未定义行为告警 |
+| 内存与安全检查 | `ctest --preset asan`（ASan + UBSan） | **62/62 通过** | 无内存泄漏与未定义行为告警 |
 
 ### `wrk` 10,000 并发长连接三轮实测明细
 

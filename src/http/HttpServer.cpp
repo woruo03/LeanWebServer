@@ -54,6 +54,7 @@ HttpServer::HttpServer(net::EventLoop* event_loop, uint16_t port, int num_thread
       }()) {}
 
 HttpServer::~HttpServer() {
+    join();
     if (signal_channel_) {
         signal_channel_->disable_all();
         signal_channel_->remove();
@@ -92,6 +93,12 @@ void HttpServer::stop() {
                 }
             });
         });
+    }
+}
+
+void HttpServer::join() {
+    if (event_loop_thread_pool_) {
+        event_loop_thread_pool_->stop();
     }
 }
 

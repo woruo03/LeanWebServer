@@ -24,8 +24,9 @@ fi
 
 rm -rf ./logs
 mkdir -p ./logs
+STDERR_LOG="./logs/server_stderr.tmp"
 
-$BIN -p "$PORT" &
+$BIN -p "$PORT" 2>"$STDERR_LOG" &
 SERVER_PID=$!
 trap 'kill -9 $SERVER_PID 2>/dev/null || true' EXIT
 
@@ -53,14 +54,35 @@ if [[ $DIFF_MS -gt 2500 ]]; then
     exit 1
 fi
 
-# 检查日志中包含 shutdown complete
+# 校验无日志在 Logger::shutdown() 后泄漏至 stderr
+if [[ -s "$STDERR_LOG" ]]; then
+    echo "Error: Unexpected stderr output during graceful shutdown:" >&2
+    cat "$STDERR_LOG" >&2
+    exit 1
+fi
+rm -f "$STDERR_LOG"
+
+# 校验日志文件存在、所有 Reactor 线程均已落盘 stop looping，且 Shutdown complete 严格位于末行
 LOG_FILE=$(ls -t ./logs/lean_web_server.*.log 2>/dev/null | head -n 1)
-if [[ -n "$LOG_FILE" && -f "$LOG_FILE" ]]; then
-    if grep -q "Shutdown complete" "$LOG_FILE"; then
-        echo "Found 'Shutdown complete' in $LOG_FILE"
-    else
-        echo "Warning: 'Shutdown complete' not found in $LOG_FILE" >&2
-    fi
+if [[ -z "$LOG_FILE" || ! -f "$LOG_FILE" ]]; then
+    echo "Error: No log file found in ./logs/" >&2
+    exit 1
+fi
+
+START_COUNT=$(grep -c "start looping" "$LOG_FILE" || true)
+STOP_COUNT=$(grep -c "stop looping" "$LOG_FILE" || true)
+LAST_LINE=$(tail -n 1 "$LOG_FILE")
+
+echo "Reactor loops started=${START_COUNT}, stopped=${STOP_COUNT} in $LOG_FILE"
+
+if [[ $START_COUNT -le 0 || $START_COUNT -ne $STOP_COUNT ]]; then
+    echo "Error: Mismatched EventLoop start/stop count (${START_COUNT} vs ${STOP_COUNT}) in $LOG_FILE" >&2
+    exit 1
+fi
+
+if [[ "$LAST_LINE" != *"Shutdown complete"* ]]; then
+    echo "Error: Last log line is not 'Shutdown complete': $LAST_LINE" >&2
+    exit 1
 fi
 
 trap - EXIT

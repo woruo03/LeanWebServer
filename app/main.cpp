@@ -65,19 +65,23 @@ int main(int argc, char* argv[]) {
     lean_web_server::base::Logger::get_instance().init(config.log);
     LOG_INFO << "LeanWebServer version " << LEAN_SERVER_VERSION << " starting up";
 
-    lean_web_server::net::EventLoop main_loop(config.timeout.timer_wheel_slots);
-    lean_web_server::http::HttpServer server(&main_loop, config);
+    {
+        lean_web_server::net::EventLoop main_loop(config.timeout.timer_wheel_slots);
+        lean_web_server::http::HttpServer server(&main_loop, config);
 
-    if (!server.valid()) {
-        LOG_FATAL << "Server listen socket is invalid, port=" << config.port;
-        lean_web_server::base::Logger::get_instance().shutdown();
-        return k_exit_bind;
+        if (!server.valid()) {
+            LOG_FATAL << "Server listen socket is invalid, port=" << config.port;
+            lean_web_server::base::Logger::get_instance().shutdown();
+            return k_exit_bind;
+        }
+
+        server.start();
+        main_loop.loop();
+
+        server.stop();
+        server.join();
     }
 
-    server.start();
-    main_loop.loop();
-
-    server.stop();
     LOG_INFO << "Shutdown complete, flushing logs";
     lean_web_server::base::Logger::get_instance().shutdown();
 

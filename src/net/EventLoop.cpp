@@ -138,10 +138,10 @@ void EventLoop::new_connection(int sockfd, uint64_t conn_id, const TimeoutConfig
 void EventLoop::erase_connection(int fd) {
     local_connections_.erase(fd);
     if (draining_ && local_connections_.empty()) {
-        if (on_drain_complete_) {
-            on_drain_complete_();
-        }
         quit();
+        if (auto cb = std::move(on_drain_complete_)) {
+            cb();
+        }
     }
 }
 
@@ -150,10 +150,10 @@ void EventLoop::initiate_graceful_shutdown(Functor on_complete) {
     on_drain_complete_ = std::move(on_complete);
 
     if (local_connections_.empty()) {
-        if (on_drain_complete_) {
-            on_drain_complete_();
-        }
         quit();
+        if (auto cb = std::move(on_drain_complete_)) {
+            cb();
+        }
         return;
     }
 

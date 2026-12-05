@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstring>
 #include <thread>
 #include <type_traits>
@@ -40,6 +41,7 @@ TEST(BaseTest, B2_CurrentThreadConsistency) {
     int len = current_thread::tid_string_length();
     EXPECT_EQ(len, static_cast<int>(std::strlen(str)));
     EXPECT_EQ(std::stoi(str), tid1);
+    EXPECT_EQ(current_thread::tid_view(), std::string_view(str, static_cast<size_t>(len)));
 
     int other_tid = 0;
     std::thread t([&other_tid] { other_tid = current_thread::tid(); });
@@ -93,6 +95,30 @@ TEST(TimestampTest, TS3_FormattedStringLength) {
     std::string fn = now.to_filename_string();
     EXPECT_EQ(fn.length(), 15U);
     EXPECT_EQ(fn[8], '-');
+
+    // 验证零分配 format_to 与 to_formatted_string 完全一致且边界安全
+    std::array<char, Timestamp::k_formatted_buffer_size> buf{};
+    const size_t n_us = now.format_to(buf.data(), buf.size(), true);
+    EXPECT_EQ(n_us, 26U);
+    EXPECT_EQ(std::string_view(buf.data(), n_us), s);
+
+    const size_t n_no_us = now.format_to(buf.data(), buf.size(), false);
+    EXPECT_EQ(n_no_us, 19U);
+    EXPECT_EQ(std::string_view(buf.data(), n_no_us), s_no_us);
+
+    EXPECT_EQ(now.format_to(buf.data(), 10, true), 0U);
+    EXPECT_EQ(now.format_to(nullptr, buf.size(), true), 0U);
+
+    // 验证 epoch=0 与 sec=-1 在全新线程（冷 TLS）首调均不因哨兵值碰撞返回空串
+    std::string zero_str;
+    std::string neg_one_str;
+    std::thread t_zero([&zero_str] { zero_str = Timestamp(0).to_formatted_string(true); });
+    std::thread t_neg(
+        [&neg_one_str] { neg_one_str = Timestamp(-1000000).to_formatted_string(true); });
+    t_zero.join();
+    t_neg.join();
+    EXPECT_EQ(zero_str.length(), 26U);
+    EXPECT_EQ(neg_one_str.length(), 26U);
 }
 
 // ── TS4: 比较全序 ──

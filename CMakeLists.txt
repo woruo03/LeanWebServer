@@ -19,8 +19,8 @@ endif()
 
 # 仅顶层项目生效的开发环境配置（避免作为子项目引入时覆盖宿主工程配置）
 if(PROJECT_IS_TOP_LEVEL)
-    # 强制/推荐 C++17 标准
-    set(CMAKE_CXX_STANDARD 17)
+    # 强制/推荐 C++20 标准
+    set(CMAKE_CXX_STANDARD 20)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
     set(CMAKE_CXX_EXTENSIONS OFF)
 

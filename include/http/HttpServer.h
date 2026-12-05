@@ -45,8 +45,11 @@ public:
     /// 启动服务器（开启监听端口与工作线程池）
     void start();
 
-    /// 优雅停止服务器（关闭监听并向所有 Sub-Reactor 广播排空流程）
+    /// 异步发起优雅停机（非阻塞：关闭监听并向所有 Sub-Reactor 广播排空，可在 main_loop 回调内调用）
     void stop();
+
+    /// 同步回收全部 Sub-Reactor 工作线程（幂等；应在 main_loop_->loop() 返回后调用，析构自动兜底）
+    void join();
 
     /// 检查底层监听套接字是否有效创建并绑定成功
     [[nodiscard]] bool valid() const { return accepter_->is_valid(); }

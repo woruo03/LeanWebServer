@@ -43,10 +43,10 @@ public:
     /// 轮询获取下一个承接连接的 Sub-Reactor 事件循环
     EventLoop* get_next_loop();
 
-    /// 获取所有 Sub-Reactor 事件循环指针集合（用于广播优雅停机排空）
-    [[nodiscard]] const std::vector<EventLoop*>& loops() const noexcept { return eventLoops_; }
+    /// 获取当前存活的 Sub-Reactor 事件循环指针快照（线程安全，用于广播优雅停机排空）
+    [[nodiscard]] std::vector<EventLoop*> loops() const;
 
-    /// 广播退出并依次 join() 回收所有工作线程
+    /// 广播退出并同步 join() 回收所有工作线程（幂等、线程安全）
     void stop();
 
 private:
@@ -54,7 +54,8 @@ private:
     int num_threads_;                     // 线程池设定的线程数量
     EventLoop* baseLoop_;                 // 主 Reactor 指针（在 num_threads_ == 0 时兜底）
     size_t timer_wheel_slots_{1024};      // 时间轮散列槽位数
-    std::mutex mutex_;                    // 保护初始化同步
+    mutable std::mutex mutex_;            // 保护 eventLoops_ 启动与退出读写同步
+    std::mutex stop_mutex_;               // 串行化 stop()，确保并发调用方均等待全部 join 完成
     std::condition_variable cv_;          // 启动就绪条件变量
     std::vector<EventLoop*> eventLoops_;  // Sub-Reactor 事件循环集合
     std::vector<std::thread> threads_;    // 托管的 OS 线程句柄列表

@@ -7,10 +7,12 @@
  */
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <array>
@@ -18,10 +20,13 @@
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <fstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
+#include "base/Logger.h"
 #include "http/HttpServer.h"
 #include "net/EventLoop.h"
 #include "net/TcpConnection.h"
@@ -529,4 +534,95 @@ TEST(IntegrationTimeoutTest, K8_DoubleCloseSafe) {
     conn->connect_destroyed();
 
     EXPECT_EQ(conn->state(), TcpConnection::State::kDisconnected);
+}
+
+// ── S6: 停机时序回归（全部 Sub-Reactor 先于完结日志与 Logger::shutdown 回收落盘） ──
+TEST(IntegrationTimeoutTest, S6_ShutdownOrderAndLogCompleteness) {
+    const std::string test_dir = "./logs_test_s6";
+    ::mkdir(test_dir.c_str(), 0755);
+
+    auto clear_logs = [&test_dir] {
+        DIR* dp = ::opendir(test_dir.c_str());
+        if (dp == nullptr) {
+            return;
+        }
+        struct dirent* ep = nullptr;
+        while ((ep = ::readdir(dp)) != nullptr) {
+            const std::string_view name(ep->d_name);
+            if (name.ends_with(".log")) {
+                std::string path = test_dir;
+                path += '/';
+                path += name;
+                ::unlink(path.c_str());
+            }
+        }
+        ::closedir(dp);
+    };
+    clear_logs();
+
+    lean_web_server::base::LogConfig log_cfg;
+    log_cfg.log_dir = test_dir;
+    log_cfg.base_name = "test_s6";
+    log_cfg.default_level = lean_web_server::base::LogLevel::INFO;
+    lean_web_server::base::Logger::get_instance().init(log_cfg);
+
+    constexpr int k_io_threads = 4;
+    {
+        EventLoop main_loop;
+        HttpServer server(&main_loop, 19012, k_io_threads);
+        server.start();
+
+        std::thread server_thread([&main_loop] { main_loop.loop(); });
+        std::this_thread::sleep_for(30ms);
+
+        main_loop.run_in_loop([&server] { server.stop(); });
+        server_thread.join();
+
+        server.stop();
+        server.join();
+    }
+
+    LOG_INFO << "Shutdown complete, flushing logs";
+    lean_web_server::base::Logger::get_instance().shutdown();
+
+    std::vector<std::string> lines;
+    DIR* dp = ::opendir(test_dir.c_str());
+    ASSERT_NE(dp, nullptr);
+    struct dirent* ep = nullptr;
+    while ((ep = ::readdir(dp)) != nullptr) {
+        const std::string_view name(ep->d_name);
+        if (name.ends_with(".log")) {
+            std::string path = test_dir;
+            path += '/';
+            path += name;
+            std::ifstream ifs(path);
+            std::string line;
+            while (std::getline(ifs, line)) {
+                if (!line.empty()) {
+                    lines.push_back(std::move(line));
+                }
+            }
+        }
+    }
+    ::closedir(dp);
+
+    int start_count = 0;
+    int stop_count = 0;
+    for (const auto& line : lines) {
+        if (line.find("start looping") != std::string::npos) {
+            ++start_count;
+        }
+        if (line.find("stop looping") != std::string::npos) {
+            ++stop_count;
+        }
+    }
+
+    ASSERT_FALSE(lines.empty());
+    EXPECT_EQ(start_count, k_io_threads + 1);
+    EXPECT_EQ(stop_count, k_io_threads + 1);
+    EXPECT_NE(lines.back().find("Shutdown complete, flushing logs"), std::string::npos)
+        << "Last line was: " << lines.back();
+
+    clear_logs();
+    ::rmdir(test_dir.c_str());
 }

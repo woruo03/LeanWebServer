@@ -1,9 +1,9 @@
 /**
  * @file Logger.cpp
- * @brief 前端单例日志门面与流式格式化实现
+ * @brief 前端单例日志门面与零堆分配流式格式化实现
  * @author woruo03
- * @date 2026-11-18
- * @version 1.0
+ * @date 2026-12-05
+ * @version 2.0
  */
 
 #include "base/Logger.h"
@@ -13,9 +13,10 @@
 #include <unistd.h>
 
 #include <array>
-#include <cstdarg>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 
 #include "base/AsyncLogging.h"
 #include "base/CurrentThread.h"
@@ -30,15 +31,16 @@ thread_local int t_tid_string_length = 0;
 void cache_tid() {
     if (t_cached_tid == 0) {
         t_cached_tid = static_cast<int>(::syscall(SYS_gettid));
+        const int len = std::snprintf(t_tid_string.data(), t_tid_string.size(), "%d", t_cached_tid);
         t_tid_string_length =
-            std::snprintf(t_tid_string.data(), t_tid_string.size(), "%d", t_cached_tid);
+            (len > 0) ? std::min(len, static_cast<int>(t_tid_string.size() - 1)) : 0;
     }
 }
 
 }  // namespace current_thread
 
 namespace {
-constexpr std::string_view digits =
+constexpr std::string_view k_digits =
     "00010203040506070809"
     "10111213141516171819"
     "20212223242526272829"
@@ -50,72 +52,87 @@ constexpr std::string_view digits =
     "80818283848586878889"
     "90919293949596979899";
 
-const char* level_name(LogLevel level) {
+constexpr std::string_view k_truncated_suffix = "...[truncated]\n";
+
+constexpr char level_char(LogLevel level) noexcept {
     switch (level) {
         case LogLevel::TRACE:
-            return "T";
+            return 'T';
         case LogLevel::DEBUG:
-            return "D";
+            return 'D';
         case LogLevel::INFO:
-            return "I";
+            return 'I';
         case LogLevel::WARN:
-            return "W";
+            return 'W';
         case LogLevel::ERROR:
-            return "E";
+            return 'E';
         case LogLevel::FATAL:
-            return "F";
+            return 'F';
         case LogLevel::OFF:
-            return "O";
+            return 'O';
     }
-    return "U";
+    return 'U';
 }
 }  // namespace
 
-template <typename T>
-void LogStream::format_integer(T v) {
-    if (buffer_.avail() >= 32) {
-        std::array<char, 32> buf{};
-        char* p = buf.data() + buf.size();
-        bool negative = false;
-        using UnsignedT = std::make_unsigned_t<T>;
-        UnsignedT u;
-
-        if constexpr (std::is_signed_v<T>) {
-            if (v < 0) {
-                negative = true;
-                u = static_cast<UnsignedT>(0) - static_cast<UnsignedT>(v);
-            } else {
-                u = static_cast<UnsignedT>(v);
-            }
-        } else {
-            u = v;
-        }
-
-        while (u >= 100) {
-            auto idx = static_cast<unsigned>((u % 100) * 2);
-            u /= 100;
-            *--p = digits[idx + 1];
-            *--p = digits[idx];
-        }
-
-        if (u < 10) {
-            *--p = static_cast<char>('0' + u);
-        } else {
-            auto idx = static_cast<unsigned>(u * 2);
-            *--p = digits[idx + 1];
-            *--p = digits[idx];
-        }
-
-        if (negative) {
-            *--p = '-';
-        }
-
-        buffer_.append(p, static_cast<size_t>(buf.data() + buf.size() - p));
+void LogStream::append_data(const char* data, size_t len) noexcept {
+    if (len == 0) {
+        return;
+    }
+    const size_t written = buffer_.append_truncated(data, len);
+    if (written < len) [[unlikely]] {
+        truncated_ = true;
     }
 }
 
+template <typename T>
+void LogStream::format_integer(T v) {
+    if (buffer_.avail() == 0) [[unlikely]] {
+        truncated_ = true;
+        return;
+    }
+
+    std::array<char, 32> buf;
+    char* p = buf.data() + buf.size();
+    bool negative = false;
+    using UnsignedT = std::make_unsigned_t<T>;
+    UnsignedT u = 0;
+
+    if constexpr (std::is_signed_v<T>) {
+        if (v < 0) {
+            negative = true;
+            u = static_cast<UnsignedT>(0) - static_cast<UnsignedT>(v);
+        } else {
+            u = static_cast<UnsignedT>(v);
+        }
+    } else {
+        u = v;
+    }
+
+    while (u >= 100) {
+        const size_t idx = static_cast<size_t>(u % 100) * 2;
+        u /= 100;
+        *--p = k_digits[idx + 1];
+        *--p = k_digits[idx];
+    }
+
+    if (u < 10) {
+        *--p = static_cast<char>('0' + u);
+    } else {
+        const size_t idx = static_cast<size_t>(u) * 2;
+        *--p = k_digits[idx + 1];
+        *--p = k_digits[idx];
+    }
+
+    if (negative) {
+        *--p = '-';
+    }
+
+    append_data(p, static_cast<size_t>((buf.data() + buf.size()) - p));
+}
+
 LogStream& LogStream::operator<<(bool v) {
-    buffer_.append(v ? "1" : "0", 1);
+    append_data(v ? "1" : "0", 1);
     return *this;
 }
 
@@ -165,50 +182,78 @@ LogStream& LogStream::operator<<(float v) {
 }
 
 LogStream& LogStream::operator<<(double v) {
-    if (buffer_.avail() >= 32) {
-        std::array<char, 32> buf{};
-        int len = std::snprintf(buf.data(), buf.size(), "%.12g", v);
-        if (len > 0) {
-            buffer_.append(buf.data(), static_cast<size_t>(len));
-        }
+    if (buffer_.avail() == 0) [[unlikely]] {
+        truncated_ = true;
+        return *this;
+    }
+    std::array<char, 40> buf;
+    const auto [ptr, ec] =
+        std::to_chars(buf.data(), buf.data() + buf.size(), v, std::chars_format::general, 12);
+    if (ec == std::errc{}) {
+        append_data(buf.data(), static_cast<size_t>(ptr - buf.data()));
     }
     return *this;
 }
 
 LogStream& LogStream::operator<<(char v) {
-    buffer_.append(&v, 1);
+    append_data(&v, 1);
     return *this;
 }
 
 LogStream& LogStream::operator<<(const char* str) {
     if (str != nullptr) {
-        buffer_.append(str, std::strlen(str));
+        append_data(str, std::strlen(str));
     } else {
-        buffer_.append("(null)", 6);
+        append_data("(null)", 6);
     }
     return *this;
 }
 
 LogStream& LogStream::operator<<(std::string_view sv) {
-    buffer_.append(sv.data(), sv.size());
+    append_data(sv.data(), sv.size());
     return *this;
 }
 
 LogStream& LogStream::operator<<(const std::string& str) {
-    buffer_.append(str.data(), str.size());
+    append_data(str.data(), str.size());
     return *this;
 }
 
 LogStream& LogStream::operator<<(const void* p) {
-    auto u = reinterpret_cast<uintptr_t>(p);
-    if (buffer_.avail() >= 32) {
-        std::array<char, 32> buf{};
-        int len = std::snprintf(buf.data(), buf.size(), "0x%lx", u);
-        if (len > 0) {
-            buffer_.append(buf.data(), static_cast<size_t>(len));
-        }
+    if (buffer_.avail() == 0) [[unlikely]] {
+        truncated_ = true;
+        return *this;
+    }
+    const auto addr = reinterpret_cast<uintptr_t>(p);
+    std::array<char, 24> buf;
+    buf[0] = '0';
+    buf[1] = 'x';
+    const auto [ptr, ec] = std::to_chars(buf.data() + 2, buf.data() + buf.size(), addr, 16);
+    if (ec == std::errc{}) {
+        append_data(buf.data(), static_cast<size_t>(ptr - buf.data()));
     }
     return *this;
+}
+
+LogStream& LogStream::operator<<(Timestamp ts) {
+    if (buffer_.avail() >= Timestamp::k_formatted_buffer_size) [[likely]] {
+        const size_t n = ts.format_to(buffer_.current(), buffer_.avail(), true);
+        buffer_.add(n);
+    } else {
+        std::array<char, Timestamp::k_formatted_buffer_size> tmp;
+        const size_t n = ts.format_to(tmp.data(), tmp.size(), true);
+        append_data(tmp.data(), n);
+    }
+    return *this;
+}
+
+void LogStream::finish_line() noexcept {
+    if (!truncated_ && buffer_.avail() >= 1) [[likely]] {
+        buffer_.append("\n", 1);
+    } else {
+        truncated_ = true;
+        buffer_.overwrite_tail(k_truncated_suffix.data(), k_truncated_suffix.size());
+    }
 }
 
 // ──────────────────────────────────────────
@@ -227,82 +272,79 @@ Logger& Logger::get_instance() {
 }
 
 void Logger::init(const LogConfig& cfg) {
-    if (!async_logging_) {
+    std::scoped_lock lock(lifecycle_mutex_);
+    if (!async_logging_.load(std::memory_order_acquire)) {
         set_level(cfg.default_level);
-        async_logging_ = std::make_unique<AsyncLogging>(
-            cfg.log_dir, cfg.base_name, cfg.roll_size_bytes, cfg.flush_interval_sec);
-        async_logging_->start();
+        auto backend =
+            std::make_shared<AsyncLogging>(cfg.log_dir, cfg.base_name, cfg.roll_size_bytes,
+                                           cfg.flush_interval_sec, cfg.max_backup_files);
+        backend->start();
+        async_logging_.store(std::move(backend), std::memory_order_release);
     }
 }
 
 void Logger::shutdown() {
-    if (async_logging_) {
-        async_logging_->stop();
-        async_logging_.reset();
+    std::scoped_lock lock(lifecycle_mutex_);
+    auto backend = async_logging_.exchange(nullptr, std::memory_order_acq_rel);
+    if (backend) {
+        backend->stop();
     }
 }
 
 void Logger::append(const char* log_line, size_t len) {
-    if (async_logging_) {
-        async_logging_->append(log_line, len);
-    } else {
-        ::fwrite(log_line, 1, len, stderr);
-    }
-}
-
-void Logger::emergency_flush(const char* log_line, size_t len) {
-    if (async_logging_) {
-        async_logging_->emergency_flush(log_line, len);
-    } else {
-        ::fwrite(log_line, 1, len, stderr);
-        ::fflush(stderr);
-    }
-}
-
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-void Logger::log(LogLevel level, const char* file, int line, const char* func, const char* fmt,
-                 ...) const {
-    if (!should_log(level)) {
+    if (log_line == nullptr || len == 0) {
         return;
     }
-
-    LogMessage msg(file, line, func, level);
-    std::array<char, k_small_buffer_size> buf{};
-    va_list ap;
-    va_start(ap, fmt);
-    int len = std::vsnprintf(buf.data(), buf.size(), fmt, ap);
-    va_end(ap);
-
-    if (len > 0) {
-        msg.stream() << std::string_view(buf.data(), static_cast<size_t>(len));
+    auto backend = async_logging_.load(std::memory_order_acquire);
+    if (backend) [[likely]] {
+        backend->append(log_line, len);
+    } else {
+        ::fwrite(log_line, 1, len, stderr);
     }
+}
+
+void Logger::fatal_flush(const char* log_line, size_t len) {
+    // 若由后端写盘线程自触发 FATAL，绕开 lifecycle_mutex_ 与 shared_ptr 析构，防止 AB-BA 与自
+    // join 死锁
+    if (auto* current = AsyncLogging::current_thread_backend(); current != nullptr) {
+        current->flush_from_backend_thread(log_line, len);
+        return;
+    }
+    std::scoped_lock lock(lifecycle_mutex_);
+    auto backend = async_logging_.exchange(nullptr, std::memory_order_acq_rel);
+    if (!backend) {
+        return;
+    }
+    backend->append(log_line, len);
+    backend->stop();
 }
 
 // ──────────────────────────────────────────
 // LogMessage
 // ──────────────────────────────────────────
 
-LogMessage::LogMessage(const char* file, int line, const char* func, LogLevel level)
-    : time_(Timestamp::now()), level_(level), file_(file), line_(line), func_(func) {
-    stream_ << time_.to_formatted_string(true) << " [" << level_name(level) << "] [tid "
-            << current_thread::tid_string() << "] [" << file << ":" << line << " " << func << "] ";
+LogMessage::LogMessage(LogLevel level, std::source_location loc) : level_(level) {
+    using namespace std::string_view_literals;
+    stream_ << Timestamp::now() << " ["sv << level_char(level) << "] [tid "sv
+            << current_thread::tid_view() << "] ["sv << loc.file_name() << ':' << loc.line()
+            << "] "sv;
 }
 
 LogMessage::~LogMessage() {
-    stream_ << '\n';
-    const auto& buf = stream_.buffer();
+    stream_.finish_line();
+    const std::string_view line = stream_.buffer().view();
 
-    if (level_ == LogLevel::FATAL) {
-        ::write(STDERR_FILENO, buf.data(), buf.length());
-        Logger::get_instance().emergency_flush(buf.data(), buf.length());
+    if (level_ == LogLevel::FATAL) [[unlikely]] {
+        [[maybe_unused]] const ssize_t written = ::write(STDERR_FILENO, line.data(), line.size());
+        Logger::get_instance().fatal_flush(line.data(), line.size());
 
-        std::array<void*, 64> callstack;
-        int frames = ::backtrace(callstack.data(), 64);
+        std::array<void*, 64> callstack{};
+        const int frames = ::backtrace(callstack.data(), static_cast<int>(callstack.size()));
         ::backtrace_symbols_fd(callstack.data(), frames, STDERR_FILENO);
 
         ::abort();
     }
-    Logger::get_instance().append(buf.data(), buf.length());
+    Logger::get_instance().append(line.data(), line.size());
 }
 
 }  // namespace lean_web_server::base

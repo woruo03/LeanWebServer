@@ -1,18 +1,22 @@
 /**
  * @file Logger.h
- * @brief 前端单例日志门面、4KB 栈缓冲流式格式化与双门面日志宏定义
+ * @brief 前端单例日志门面、4KB 栈缓冲流式格式化与 C++20 单门面日志宏定义
  * @author woruo03
- * @date 2026-11-14
- * @version 1.0
+ * @date 2026-12-05
+ * @version 2.0
  */
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <source_location>
 #include <string>
 #include <string_view>
 
@@ -37,99 +41,135 @@ struct LogConfig {
     int max_backup_files = 10;                  ///< 最多保留的历史日志备份数量
 };
 
-constexpr int k_small_buffer_size = 4096;
+constexpr size_t k_small_buffer_size = 4096;
 
 /**
  * @class FixedBuffer
- * @brief 栈上高性能定长内存缓冲区模板
+ * @brief 栈上/堆上高性能定长内存缓冲区模板
  * @tparam SIZE 缓冲区字节数
  *
- * 专为无动态内存分配的快速行拼接设计，提供常数级 append、avail 与 reset 操作。
+ * 刻意不做默认全零初始化，消除每条日志 4KB / 后端每块 4MB 的冗余 memset 开销。
+ * 提供常数级 append、截断式 append_truncated、view 与 reset 操作。
  */
-template <int SIZE>
+template <size_t SIZE>
 class FixedBuffer : NonCopyable {
 public:
-    FixedBuffer() : cur_(data_.data()) {}
+    FixedBuffer() noexcept : cur_(data_.data()) {}
 
-    /// 追加数据至缓冲区（带边界检查，防溢出）
-    void append(const char* buf, size_t len) {
-        if (avail() >= len) {
+    /// 完整追加数据至缓冲区（仅在剩余容量足够时写入）
+    void append(const char* buf, size_t len) noexcept {
+        if (avail() >= len && len > 0) {
             std::memcpy(cur_, buf, len);
             cur_ += len;
         }
     }
 
-    [[nodiscard]] const char* data() const { return data_.data(); }
-    [[nodiscard]] int length() const { return static_cast<int>(cur_ - data_.data()); }
-    char* current() { return cur_; }
-    [[nodiscard]] size_t avail() const { return static_cast<size_t>(end() - cur_); }
-    void add(size_t len) { cur_ += len; }
-    void reset() { cur_ = data_.data(); }
-    void bzero() { data_.fill(0); }
+    /// 截断式追加数据（尽可能写满可用空间；返回值小于 len 时表示发生截断）
+    size_t append_truncated(const char* buf, size_t len) noexcept {
+        const size_t n = std::min(len, avail());
+        if (n > 0) {
+            std::memcpy(cur_, buf, n);
+            cur_ += n;
+        }
+        return n;
+    }
+
+    /// 覆盖缓冲区尾部最后 len 字节（用于超长截断时保证写入截断标记与换行符）
+    void overwrite_tail(const char* buf, size_t len) noexcept {
+        if (buf == nullptr || len == 0) {
+            return;
+        }
+        const size_t cur_len = length();
+        const size_t write_len = std::min(len, SIZE);
+        char* target = (cur_len >= write_len) ? (cur_ - write_len) : data_.data();
+        std::memcpy(target, buf, write_len);
+        if (cur_len < write_len) {
+            cur_ = data_.data() + write_len;
+        }
+    }
+
+    [[nodiscard]] const char* data() const noexcept { return data_.data(); }
+    [[nodiscard]] size_t length() const noexcept {
+        return static_cast<size_t>(cur_ - data_.data());
+    }
+    [[nodiscard]] std::string_view view() const noexcept { return {data_.data(), length()}; }
+    char* current() noexcept { return cur_; }
+    [[nodiscard]] size_t avail() const noexcept { return static_cast<size_t>(end() - cur_); }
+    void add(size_t len) noexcept { cur_ += std::min(len, avail()); }
+    void reset() noexcept { cur_ = data_.data(); }
 
 private:
-    [[nodiscard]] const char* end() const;
-    std::array<char, SIZE> data_{};
+    [[nodiscard]] const char* end() const noexcept { return data_.data() + data_.size(); }
+
+    std::array<char, SIZE> data_;
     char* cur_;
 };
-template <int SIZE>
-inline const char* FixedBuffer<SIZE>::end() const {
-    return data_.data() + data_.size();
-}
 
 /**
  * @class LogStream
  * @brief 轻量级高性能流式格式化器
  *
- * 内部内嵌 4KB 的 FixedBuffer，基于整数快速查表法实现基础数据类型的无锁化极速组装。
+ * 内嵌 4KB FixedBuffer，结合两位数字查表法与 <charconv> std::to_chars 实现零堆分配、无 locale
+ * 开销的极速日志行拼装；超长输入自动截断并记录状态，避免整段丢弃或行尾换行丢失。
  */
 class LogStream : NonCopyable {
 public:
     using Buffer = FixedBuffer<k_small_buffer_size>;
 
     LogStream& operator<<(bool v);
-    LogStream& operator<<(short);
-    LogStream& operator<<(unsigned short);
-    LogStream& operator<<(int);
-    LogStream& operator<<(unsigned int);
-    LogStream& operator<<(long);
-    LogStream& operator<<(unsigned long);
-    LogStream& operator<<(long long);
-    LogStream& operator<<(unsigned long long);
+    LogStream& operator<<(short v);
+    LogStream& operator<<(unsigned short v);
+    LogStream& operator<<(int v);
+    LogStream& operator<<(unsigned int v);
+    LogStream& operator<<(long v);
+    LogStream& operator<<(unsigned long v);
+    LogStream& operator<<(long long v);
+    LogStream& operator<<(unsigned long long v);
     LogStream& operator<<(float v);
-    LogStream& operator<<(double);
+    LogStream& operator<<(double v);
     LogStream& operator<<(char v);
     LogStream& operator<<(const char* str);
     LogStream& operator<<(std::string_view sv);
     LogStream& operator<<(const std::string& str);
     LogStream& operator<<(const void* p);
+    LogStream& operator<<(Timestamp ts);
 
-    [[nodiscard]] const Buffer& buffer() const { return buffer_; }
-    void reset_buffer() { buffer_.reset(); }
+    /// 结束当前日志行：正常追加 '\n'，若曾截断或缓冲写满则覆盖末尾为 "...[truncated]\n"
+    void finish_line() noexcept;
+
+    [[nodiscard]] const Buffer& buffer() const noexcept { return buffer_; }
+    [[nodiscard]] bool truncated() const noexcept { return truncated_; }
+    void reset_buffer() noexcept {
+        buffer_.reset();
+        truncated_ = false;
+    }
 
 private:
+    void append_data(const char* data, size_t len) noexcept;
+
     template <typename T>
-    void format_integer(T);
+    void format_integer(T v);
 
     Buffer buffer_;
+    bool truncated_{false};
 };
 
 /**
  * @class Logger
  * @brief 日志系统前端 Meyers 单例门面类
  *
- * 采用 Meyers 单例保证多线程并发首触无竞争初始化；对外提供流式日志与 C 风格格式化双重接口。
- * 支持原子动态调整日志级别、未初始化前 stderr 兜底输出以及 FATAL 致命崩溃时旁路落盘后 abort()。
+ * 采用 Meyers 单例与 C++20 std::atomic<std::shared_ptr<AsyncLogging>> 保证多线程并发访问与
+ * init()/shutdown() 生命周期切换完全线程安全；未初始化或停机后自动安全回退 stderr 输出。
  */
 class Logger : NonCopyable {
 public:
     /// 获取全局单例实例（线程安全）
     [[nodiscard]] static Logger& get_instance();
 
-    /// 使用指定配置初始化后端异步落盘引擎（幂等）
+    /// 使用指定配置初始化后端异步落盘引擎（幂等、线程安全）
     void init(const LogConfig& cfg);
 
-    /// 关闭日志系统并彻底排空未落盘缓冲区
+    /// 关闭日志系统并彻底排空未落盘缓冲区（幂等、线程安全）
     void shutdown();
 
     /// 动态修改过滤级别
@@ -137,54 +177,57 @@ public:
     [[nodiscard]] LogLevel level() const noexcept { return level_.load(std::memory_order_relaxed); }
     [[nodiscard]] bool should_log(LogLevel level) const noexcept { return level >= this->level(); }
 
-    /// printf 风格格式化日志底层入口（利用 __attribute__((format)) 实现编译期实参校验）
-    void log(LogLevel level, const char* file, int line, const char* func, const char* fmt, ...) const
-        __attribute__((format(printf, 6, 7)));
-
     /// 前端提交待落盘日志行至后端
     void append(const char* log_line, size_t len);
 
-    /// 致命异常/崩溃时直刷落盘旁路通道
-    void emergency_flush(const char* log_line, size_t len);
+    /// 致命日志同步排空路径：追加 FATAL 行并同步排空全部积压缓冲，确保崩溃前上下文不丢
+    void fatal_flush(const char* log_line, size_t len);
 
 private:
     Logger();
     ~Logger();
 
     std::atomic<LogLevel> level_{LogLevel::INFO};
-    std::unique_ptr<AsyncLogging> async_logging_;
+    std::mutex lifecycle_mutex_;
+    std::atomic<std::shared_ptr<AsyncLogging>> async_logging_;
 };
 
 /**
  * @class LogMessage
  * @brief RAII 单行日志包装器
  *
- * 在构造期格式化填充 "时间戳 [级别] [tid] [文件名:行号 函数名]" 头部，并在析构时追加换行符并提交至
- * Logger。 当级别为 FATAL 时，析构自动触发 emergency_flush 并调用 ::abort() 产生 core dump。
+ * 构造期零堆分配拼装 "时间戳 [级别] [tid] [相对路径:行号] " 头部，析构时保证换行（超长标记
+ * "...[truncated]\n"）并提交至 Logger；FATAL 级别析构时先写 stderr、同步排空队列、输出调用栈并
+ * ::abort()。
  */
-class LogMessage {
+class LogMessage : NonCopyable {
 public:
-    LogMessage(const char* file, int line, const char* func, LogLevel level);
+    explicit LogMessage(LogLevel level, std::source_location loc = std::source_location::current());
     ~LogMessage();
 
-    LogStream& stream() { return stream_; }
+    LogStream& stream() noexcept { return stream_; }
 
 private:
-    Timestamp time_;
     LogStream stream_;
     LogLevel level_;
-    [[maybe_unused]] const char* file_;
-    [[maybe_unused]] int line_;
-    [[maybe_unused]] const char* func_;
 };
 
-// 6. 双门面宏定义（现代 C++ 流式规范 + printf 格式化兼容规范）
-#define LOG_STREAM_IMPL(level)                                                    \
-    if (::lean_web_server::base::Logger::get_instance().should_log(               \
-            ::lean_web_server::base::LogLevel::level))                            \
-    ::lean_web_server::base::LogMessage(__FILE__, __LINE__, __func__,             \
-                                        ::lean_web_server::base::LogLevel::level) \
-        .stream()
+/// 用于将流式日志宏收拢为 void 表达式，彻底杜绝 if/else 下的 dangling-else 陷阱
+struct LogMessageVoidify {
+    void operator&([[maybe_unused]] const LogStream& stream) const noexcept {}
+};
+
+// 单一现代 C++ 流式日志宏门面（支持级别短路求值、std::source_location 与无 dangling-else）
+// NOLINTBEGIN(bugprone-macro-parentheses)
+#define LOG_STREAM_IMPL(level)                                                              \
+    !::lean_web_server::base::Logger::get_instance().should_log(                            \
+        ::lean_web_server::base::LogLevel::level)                                           \
+        ? static_cast<void>(0)                                                              \
+        : ::lean_web_server::base::LogMessageVoidify{} &                                    \
+              ::lean_web_server::base::LogMessage(::lean_web_server::base::LogLevel::level, \
+                                                  std::source_location::current())          \
+                  .stream()
+// NOLINTEND(bugprone-macro-parentheses)
 
 #define LOG_TRACE LOG_STREAM_IMPL(TRACE)
 #define LOG_DEBUG LOG_STREAM_IMPL(DEBUG)
@@ -192,30 +235,8 @@ private:
 #define LOG_WARN LOG_STREAM_IMPL(WARN)
 #define LOG_ERROR LOG_STREAM_IMPL(ERROR)
 #define LOG_FATAL                                                                 \
-    ::lean_web_server::base::LogMessage(__FILE__, __LINE__, __func__,             \
-                                        ::lean_web_server::base::LogLevel::FATAL) \
+    ::lean_web_server::base::LogMessage(::lean_web_server::base::LogLevel::FATAL, \
+                                        std::source_location::current())          \
         .stream()
-
-#ifdef __clang__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
-#endif
-
-#define LEAN_LOG_FMT_IMPL(level, ...)                                         \
-    do {                                                                      \
-        if (::lean_web_server::base::Logger::get_instance().should_log(       \
-                ::lean_web_server::base::LogLevel::level)) {                  \
-            ::lean_web_server::base::Logger::get_instance().log(              \
-                ::lean_web_server::base::LogLevel::level, __FILE__, __LINE__, \
-                __func__, ##__VA_ARGS__);                                     \
-        }                                                                     \
-    } while (0)
-
-#define LOG_FMT_TRACE(...) LEAN_LOG_FMT_IMPL(TRACE, __VA_ARGS__)
-#define LOG_FMT_DEBUG(...) LEAN_LOG_FMT_IMPL(DEBUG, __VA_ARGS__)
-#define LOG_FMT_INFO(...) LEAN_LOG_FMT_IMPL(INFO, __VA_ARGS__)
-#define LOG_FMT_WARN(...) LEAN_LOG_FMT_IMPL(WARN, __VA_ARGS__)
-#define LOG_FMT_ERROR(...) LEAN_LOG_FMT_IMPL(ERROR, __VA_ARGS__)
-#define LOG_FMT_FATAL(...) LEAN_LOG_FMT_IMPL(FATAL, __VA_ARGS__)
 
 }  // namespace lean_web_server::base

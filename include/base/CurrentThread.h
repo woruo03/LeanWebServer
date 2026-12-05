@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <string_view>
 
 namespace lean_web_server::base::current_thread {
 
@@ -27,7 +28,7 @@ void cache_tid();
  * @return 整数型 TID（如 12345）
  */
 inline int tid() {
-    if (__builtin_expect(static_cast<long>(t_cached_tid == 0), 0) != 0) {
+    if (t_cached_tid == 0) [[unlikely]] {
         cache_tid();
     }
     return t_cached_tid;
@@ -38,7 +39,7 @@ inline int tid() {
  * @return 字符指针，如 "12345"
  */
 inline const char* tid_string() {
-    if (__builtin_expect(static_cast<long>(t_cached_tid == 0), 0) != 0) {
+    if (t_cached_tid == 0) [[unlikely]] {
         cache_tid();
     }
     return t_tid_string.data();
@@ -48,10 +49,20 @@ inline const char* tid_string() {
  * @brief 获取 TID 字符串的有效字符长度
  */
 inline int tid_string_length() {
-    if (__builtin_expect(static_cast<long>(t_cached_tid == 0), 0) != 0) {
+    if (t_cached_tid == 0) [[unlikely]] {
         cache_tid();
     }
     return t_tid_string_length;
+}
+
+/**
+ * @brief 获取预格式化 TID 的零拷贝视图（避免日志热路径重复 strlen）
+ */
+inline std::string_view tid_view() {
+    if (t_cached_tid == 0) [[unlikely]] {
+        cache_tid();
+    }
+    return {t_tid_string.data(), static_cast<size_t>(t_tid_string_length)};
 }
 
 }  // namespace lean_web_server::base::current_thread

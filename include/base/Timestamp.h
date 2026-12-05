@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <compare>
+#include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <string>
@@ -56,6 +58,9 @@ public:
     /// 转换为人类可读的标准时间字符串格式 "yyyy-MM-dd HH:mm:ss.zzzzzz"
     [[nodiscard]] std::string to_string() const;
 
+    /// 零堆分配格式化写入调用方缓冲区（不追加 '\0'），返回实际写入字节数（空间不足返回 0）
+    [[nodiscard]] size_t format_to(char* buf, size_t size, bool show_us = true) const noexcept;
+
     /// 格式化时间输出；show_us 指定是否输出微秒字段
     [[nodiscard]] std::string to_formatted_string(bool show_us = true) const;
 
@@ -68,19 +73,11 @@ public:
         return Timestamp(micro_seconds_since_epoch_ + delta);
     }
 
-    // 全序比较操作符重载
-    friend bool operator<(Timestamp a, Timestamp b) {
-        return a.micro_seconds_since_epoch_ < b.micro_seconds_since_epoch_;
-    }
-    friend bool operator==(Timestamp a, Timestamp b) {
-        return a.micro_seconds_since_epoch_ == b.micro_seconds_since_epoch_;
-    }
-    friend bool operator<=(Timestamp a, Timestamp b) { return !(b < a); }
-    friend bool operator>(Timestamp a, Timestamp b) { return b < a; }
-    friend bool operator>=(Timestamp a, Timestamp b) { return !(a < b); }
-    friend bool operator!=(Timestamp a, Timestamp b) { return !(a == b); }
+    // C++20 三路全序比较操作符
+    friend auto operator<=>(const Timestamp&, const Timestamp&) = default;
 
     static constexpr int k_micro_seconds_per_second = 1000 * 1000;
+    static constexpr size_t k_formatted_buffer_size = 32;
 
 private:
     int64_t micro_seconds_since_epoch_{0};
