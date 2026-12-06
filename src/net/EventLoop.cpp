@@ -82,7 +82,11 @@ void EventLoop::loop() {
     }
 
     LOG_INFO << "EventLoop " << static_cast<const void*>(this) << " stop looping";
-    looping_ = false;
+    looping_.store(false, std::memory_order_release);
+
+    if (auto cb = std::move(on_drain_complete_)) {
+        cb();
+    }
 }
 
 void EventLoop::run_in_loop(Functor cb) {
@@ -139,8 +143,10 @@ void EventLoop::erase_connection(int fd) {
     local_connections_.erase(fd);
     if (draining_ && local_connections_.empty()) {
         quit();
-        if (auto cb = std::move(on_drain_complete_)) {
-            cb();
+        if (!looping_.load(std::memory_order_acquire)) {
+            if (auto cb = std::move(on_drain_complete_)) {
+                cb();
+            }
         }
     }
 }
@@ -151,8 +157,10 @@ void EventLoop::initiate_graceful_shutdown(Functor on_complete) {
 
     if (local_connections_.empty()) {
         quit();
-        if (auto cb = std::move(on_drain_complete_)) {
-            cb();
+        if (!looping_.load(std::memory_order_acquire)) {
+            if (auto cb = std::move(on_drain_complete_)) {
+                cb();
+            }
         }
         return;
     }

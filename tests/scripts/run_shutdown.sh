@@ -85,5 +85,26 @@ if [[ "$LAST_LINE" != *"Shutdown complete"* ]]; then
     exit 1
 fi
 
+# 当存在 Sub-Reactor（START_COUNT > 1）时，严格校验五阶段行号单调递增：
+# 全部 Sub-Reactor stop looping < All Sub-Reactors stopped < Main stop looping < All Sub-Reactor threads joined < Shutdown complete
+if [[ $START_COUNT -gt 1 ]]; then
+    SUB_COUNT=$((START_COUNT - 1))
+    NOTIFY_LINE=$(grep -n "All Sub-Reactors stopped, notifying main_loop to quit" "$LOG_FILE" | head -n 1 | cut -d: -f1 || true)
+    JOINED_LINE=$(grep -n "All Sub-Reactor threads joined (count=${SUB_COUNT})" "$LOG_FILE" | head -n 1 | cut -d: -f1 || true)
+    COMPLETE_LINE=$(grep -n "Shutdown complete, flushing logs" "$LOG_FILE" | tail -n 1 | cut -d: -f1 || true)
+    LAST_SUB_STOP_LINE=$(grep -n "stop looping" "$LOG_FILE" | sed -n "${SUB_COUNT}p" | cut -d: -f1 || true)
+    MAIN_STOP_LINE=$(grep -n "stop looping" "$LOG_FILE" | tail -n 1 | cut -d: -f1 || true)
+
+    if [[ -z "$NOTIFY_LINE" || -z "$JOINED_LINE" || -z "$COMPLETE_LINE" || -z "$LAST_SUB_STOP_LINE" || -z "$MAIN_STOP_LINE" ]]; then
+        echo "Error: Missing expected shutdown stage marker in $LOG_FILE" >&2
+        exit 1
+    fi
+
+    if ! (( LAST_SUB_STOP_LINE < NOTIFY_LINE && NOTIFY_LINE < MAIN_STOP_LINE && MAIN_STOP_LINE < JOINED_LINE && JOINED_LINE < COMPLETE_LINE )); then
+        echo "Error: Shutdown log stages out of order (last_sub_stop=${LAST_SUB_STOP_LINE}, notify=${NOTIFY_LINE}, main_stop=${MAIN_STOP_LINE}, joined=${JOINED_LINE}, complete=${COMPLETE_LINE})" >&2
+        exit 1
+    fi
+fi
+
 trap - EXIT
 echo "=== Shutdown test passed successfully! ==="

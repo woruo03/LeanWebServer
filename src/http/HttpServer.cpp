@@ -80,15 +80,16 @@ void HttpServer::stop() {
 
     auto targets = event_loop_thread_pool_->loops();
     if (targets.empty()) {
-        targets.push_back(main_loop_);
+        main_loop_->run_in_loop([main = main_loop_] { main->initiate_graceful_shutdown(); });
+        return;
     }
 
     auto remaining = std::make_shared<std::atomic<size_t>>(targets.size());
     for (auto* loop : targets) {
         loop->run_in_loop([loop, remaining, main = main_loop_] {
             loop->initiate_graceful_shutdown([remaining, main] {
-                if (remaining->fetch_sub(1) == 1) {
-                    LOG_INFO << "All Sub-Reactors drained, notifying main_loop to quit";
+                if (remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    LOG_INFO << "All Sub-Reactors stopped, notifying main_loop to quit";
                     main->quit();
                 }
             });

@@ -78,8 +78,8 @@ int main(int argc, char* argv[]) {
         server.start();
         main_loop.loop();
 
-        server.stop();
-        server.join();
+        server.stop();  // Ctrl-C 时会自动调用
+        server.join();  // 析构时会自动调用
     }
 
     LOG_INFO << "Shutdown complete, flushing logs";

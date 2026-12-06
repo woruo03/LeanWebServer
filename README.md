@@ -52,10 +52,10 @@
 - **信号事件化**：进程启动时先调用 `pthread_sigmask(SIG_BLOCK, ...)`，让日志后台线程与工作线程池统一屏蔽 `SIGINT`/`SIGTERM`，再由主事件循环通过 Linux `signalfd` 接收信号，避免传统异步信号处理函数中的不可重入与死锁风险。
 - **5 阶段排空流程**：
   1. `Accepter::stop()` 关闭监听套接字，拒绝新连接；
-  2. 向所有 Sub-Reactor 广播 `initiate_graceful_shutdown()`；
+  2. 向所有 Sub-Reactor 广播 `initiate_graceful_shutdown()`（`io_threads == 0` 单线程模式直接排空 `main_loop_` 并退出）；
   3. 各 IO 线程并行对本地连接执行 `force_close()`：无积压数据的立即关闭，有待发数据的切入 `kDisconnecting`，等待写缓冲排空或 5s 宽限期结束；
-  4. 最后一个完成排空的 Sub-Reactor 唤醒 `main_loop` 退出；
-  5. 线程池 `join()` 回收所有线程，冲刷日志并以退出码 0 结束。
+  4. 各 Sub-Reactor 排空退出 `loop()` 并落盘 `stop looping` 后才触发完成回调，由最后一个退出循环的 Sub-Reactor（`fetch_sub(1, acq_rel) == 1`）通知 `main_loop` 退出；
+  5. `main_loop` 退出后，在独立作用域内 `join()` 回收全部工作线程并完成对象析构，随后写入末行 `Shutdown complete`、冲刷日志并以退出码 0 结束，保证五阶段日志严格有序且无 `stderr` 泄漏。
 - **二次信号兜底**：排空过程中再次收到中断信号时恢复默认处理并强制退出，避免卡死。
 
 ---
@@ -114,7 +114,7 @@
     ├── test_server_config.cpp  # 配置与命令行解析单元测试
     └── scripts/                # 集成验收与压测脚本
         ├── run_smoke.sh        # 冒烟测试（HTTP/1.1、400 Bad Request、HTTP/1.0）
-        ├── run_shutdown.sh     # 优雅停机耗时与退出码校验
+        ├── run_shutdown.sh     # 优雅停机耗时、退出码与五阶段日志有序性校验
         ├── run_timeout.sh      # 空闲连接超时剔除验证
         └── gen_load.cpp        # 并发负载生成器
 ```
@@ -176,7 +176,7 @@ ctest --preset asan --output-on-failure
 # 1. 冒烟测试（验证 HTTP/1.1 Keep-Alive、畸形 400 校验、HTTP/1.0 短连接）
 bash tests/scripts/run_smoke.sh ./build/dev/app/lean_web_server
 
-# 2. 优雅停机测试（验证信号通知、2ms 极速停机、退出码 0 与日志排空）
+# 2. 优雅停机测试（验证信号通知、退出码 0、零 stderr 泄漏与五阶段停机日志严格有序）
 bash tests/scripts/run_shutdown.sh ./build/dev/app/lean_web_server
 
 # 3. 编译受控负载生成器并进行压力测试

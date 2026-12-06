@@ -607,21 +607,48 @@ TEST(IntegrationTimeoutTest, S6_ShutdownOrderAndLogCompleteness) {
     ::closedir(dp);
 
     int start_count = 0;
-    int stop_count = 0;
-    for (const auto& line : lines) {
+    std::vector<size_t> stop_line_indices;
+    size_t all_stopped_idx = std::string::npos;
+    size_t joined_idx = std::string::npos;
+    size_t shutdown_complete_idx = std::string::npos;
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const auto& line = lines[i];
         if (line.find("start looping") != std::string::npos) {
             ++start_count;
         }
         if (line.find("stop looping") != std::string::npos) {
-            ++stop_count;
+            stop_line_indices.push_back(i);
+        }
+        if (line.find("All Sub-Reactors stopped, notifying main_loop to quit") !=
+            std::string::npos) {
+            all_stopped_idx = i;
+        }
+        if (line.find("All Sub-Reactor threads joined (count=4)") != std::string::npos) {
+            joined_idx = i;
+        }
+        if (line.find("Shutdown complete, flushing logs") != std::string::npos) {
+            shutdown_complete_idx = i;
         }
     }
 
     ASSERT_FALSE(lines.empty());
     EXPECT_EQ(start_count, k_io_threads + 1);
-    EXPECT_EQ(stop_count, k_io_threads + 1);
-    EXPECT_NE(lines.back().find("Shutdown complete, flushing logs"), std::string::npos)
-        << "Last line was: " << lines.back();
+    ASSERT_EQ(stop_line_indices.size(), static_cast<size_t>(k_io_threads + 1));
+    ASSERT_NE(all_stopped_idx, std::string::npos);
+    ASSERT_NE(joined_idx, std::string::npos);
+    ASSERT_NE(shutdown_complete_idx, std::string::npos);
+
+    // 严格五阶段行序断言：
+    // 前 N 条 Sub-Reactor stop looping < All Sub-Reactors stopped < Main stop looping < joined <
+    // Shutdown complete（末行）
+    for (size_t k = 0; k < static_cast<size_t>(k_io_threads); ++k) {
+        EXPECT_LT(stop_line_indices[k], all_stopped_idx);
+    }
+    EXPECT_LT(all_stopped_idx, stop_line_indices[static_cast<size_t>(k_io_threads)]);
+    EXPECT_LT(stop_line_indices[static_cast<size_t>(k_io_threads)], joined_idx);
+    EXPECT_LT(joined_idx, shutdown_complete_idx);
+    EXPECT_EQ(shutdown_complete_idx, lines.size() - 1);
 
     clear_logs();
     ::rmdir(test_dir.c_str());

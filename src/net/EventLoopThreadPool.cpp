@@ -10,6 +10,7 @@
 
 #include <cassert>
 
+#include "base/Logger.h"
 #include "net/EventLoop.h"
 
 namespace lean_web_server::net {
@@ -77,15 +78,20 @@ void EventLoopThreadPool::stop() {
             }
         }
     }
+    size_t joined_count = 0;
     for (auto& th : threads_) {
         if (th.joinable()) {
             th.join();
+            ++joined_count;
         }
     }
     {
         std::scoped_lock<std::mutex> lock(mutex_);
         threads_.clear();
         eventLoops_.clear();
+    }
+    if (joined_count > 0) {
+        LOG_INFO << "All Sub-Reactor threads joined (count=" << joined_count << ")";
     }
 }
 
