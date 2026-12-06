@@ -24,13 +24,9 @@ Timestamp Timestamp::now() {
     return Timestamp(micro_seconds);
 }
 
-std::string Timestamp::to_string() const {
-    return to_formatted_string(true);
-}
-
 size_t Timestamp::format_to(char* buf, size_t size, bool show_us) const noexcept {
-    const time_t sec = seconds();
-    const int64_t us = std::max<int64_t>(micro_seconds(), 0);
+    const time_t sec = get_seconds();
+    const int64_t us = std::max<int64_t>(get_micro_seconds(), 0);
 
     thread_local bool t_has_cached_second = false;
     thread_local time_t t_last_second = 0;
@@ -79,7 +75,7 @@ std::string Timestamp::to_formatted_string(bool show_us) const {
 
 std::string Timestamp::to_filename_string() const {
     std::array<char, 32> buf{};
-    const time_t sec = seconds();
+    const time_t sec = get_seconds();
     struct tm tm_time{};
     if (::localtime_r(&sec, &tm_time) == nullptr) {
         return "";

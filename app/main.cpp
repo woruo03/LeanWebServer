@@ -6,10 +6,9 @@
  * @version 1.0
  */
 
-#include <sys/stat.h>
-#include <unistd.h>
-
+#include <cerrno>
 #include <csignal>
+#include <filesystem>
 #include <iostream>
 
 #include "base/Logger.h"
@@ -56,9 +55,11 @@ int main(int argc, char* argv[]) {
         return k_exit_loop_init;
     }
 
-    if (::mkdir(config.log.log_dir.c_str(), 0755) != 0 && errno != EEXIST) {
-        std::cerr << "Failed to create log directory " << config.log.log_dir << ", errno=" << errno
-                  << '\n';
+    std::error_code fs_ec;
+    std::filesystem::create_directories(config.log.log_dir, fs_ec);
+    if (fs_ec || !std::filesystem::is_directory(config.log.log_dir, fs_ec)) {
+        std::cerr << "Failed to create log directory " << config.log.log_dir
+                  << (fs_ec ? (": " + fs_ec.message()) : ": path is not a directory") << '\n';
         return k_exit_log_init;
     }
 
@@ -69,8 +70,8 @@ int main(int argc, char* argv[]) {
         lean_web_server::net::EventLoop main_loop(config.timeout.timer_wheel_slots);
         lean_web_server::http::HttpServer server(&main_loop, config);
 
-        if (!server.valid()) {
-            LOG_FATAL << "Server listen socket is invalid, port=" << config.port;
+        if (!server.is_valid()) {
+            LOG_ERROR << "Server listen socket is invalid, port=" << config.port;
             lean_web_server::base::Logger::get_instance().shutdown();
             return k_exit_bind;
         }

@@ -58,7 +58,7 @@ public:
 
     /// 完整追加数据至缓冲区（仅在剩余容量足够时写入）
     void append(const char* buf, size_t len) noexcept {
-        if (avail() >= len && len > 0) {
+        if (get_avail() >= len && len > 0) {
             std::memcpy(cur_, buf, len);
             cur_ += len;
         }
@@ -66,7 +66,7 @@ public:
 
     /// 截断式追加数据（尽可能写满可用空间；返回值小于 len 时表示发生截断）
     size_t append_truncated(const char* buf, size_t len) noexcept {
-        const size_t n = std::min(len, avail());
+        const size_t n = std::min(len, get_avail());
         if (n > 0) {
             std::memcpy(cur_, buf, n);
             cur_ += n;
@@ -79,7 +79,7 @@ public:
         if (buf == nullptr || len == 0) {
             return;
         }
-        const size_t cur_len = length();
+        const size_t cur_len = get_length();
         const size_t write_len = std::min(len, SIZE);
         char* target = (cur_len >= write_len) ? (cur_ - write_len) : data_.data();
         std::memcpy(target, buf, write_len);
@@ -88,18 +88,22 @@ public:
         }
     }
 
-    [[nodiscard]] const char* data() const noexcept { return data_.data(); }
-    [[nodiscard]] size_t length() const noexcept {
+    [[nodiscard]] const char* get_data() const noexcept { return data_.data(); }
+    [[nodiscard]] size_t get_length() const noexcept {
         return static_cast<size_t>(cur_ - data_.data());
     }
-    [[nodiscard]] std::string_view view() const noexcept { return {data_.data(), length()}; }
-    char* current() noexcept { return cur_; }
-    [[nodiscard]] size_t avail() const noexcept { return static_cast<size_t>(end() - cur_); }
-    void add(size_t len) noexcept { cur_ += std::min(len, avail()); }
+    [[nodiscard]] std::string_view get_view() const noexcept {
+        return {data_.data(), get_length()};
+    }
+    char* get_current() noexcept { return cur_; }
+    [[nodiscard]] size_t get_avail() const noexcept {
+        return static_cast<size_t>(get_end() - cur_);
+    }
+    void add(size_t len) noexcept { cur_ += std::min(len, get_avail()); }
     void reset() noexcept { cur_ = data_.data(); }
 
 private:
-    [[nodiscard]] const char* end() const noexcept { return data_.data() + data_.size(); }
+    [[nodiscard]] const char* get_end() const noexcept { return data_.data() + data_.size(); }
 
     std::array<char, SIZE> data_;
     char* cur_;
@@ -109,7 +113,7 @@ private:
  * @class LogStream
  * @brief 轻量级高性能流式格式化器
  *
- * 内嵌 4KB FixedBuffer，结合两位数字查表法与 <charconv> std::to_chars 实现零堆分配、无 locale
+ * 内嵌 4KB FixedBuffer，结合 <charconv> std::to_chars 实现零堆分配、无 locale
  * 开销的极速日志行拼装；超长输入自动截断并记录状态，避免整段丢弃或行尾换行丢失。
  */
 class LogStream : NonCopyable {
@@ -137,8 +141,8 @@ public:
     /// 结束当前日志行：正常追加 '\n'，若曾截断或缓冲写满则覆盖末尾为 "...[truncated]\n"
     void finish_line() noexcept;
 
-    [[nodiscard]] const Buffer& buffer() const noexcept { return buffer_; }
-    [[nodiscard]] bool truncated() const noexcept { return truncated_; }
+    [[nodiscard]] const Buffer& get_buffer() const noexcept { return buffer_; }
+    [[nodiscard]] bool is_truncated() const noexcept { return truncated_; }
     void reset_buffer() noexcept {
         buffer_.reset();
         truncated_ = false;
@@ -174,8 +178,10 @@ public:
 
     /// 动态修改过滤级别
     void set_level(LogLevel level) noexcept { level_.store(level, std::memory_order_relaxed); }
-    [[nodiscard]] LogLevel level() const noexcept { return level_.load(std::memory_order_relaxed); }
-    [[nodiscard]] bool should_log(LogLevel level) const noexcept { return level >= this->level(); }
+    [[nodiscard]] LogLevel get_level() const noexcept {
+        return level_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool should_log(LogLevel level) const noexcept { return level >= get_level(); }
 
     /// 前端提交待落盘日志行至后端
     void append(const char* log_line, size_t len);
@@ -205,7 +211,7 @@ public:
     explicit LogMessage(LogLevel level, std::source_location loc = std::source_location::current());
     ~LogMessage();
 
-    LogStream& stream() noexcept { return stream_; }
+    LogStream& get_stream() noexcept { return stream_; }
 
 private:
     LogStream stream_;
@@ -226,7 +232,7 @@ struct LogMessageVoidify {
         : ::lean_web_server::base::LogMessageVoidify{} &                                    \
               ::lean_web_server::base::LogMessage(::lean_web_server::base::LogLevel::level, \
                                                   std::source_location::current())          \
-                  .stream()
+                  .get_stream()
 // NOLINTEND(bugprone-macro-parentheses)
 
 #define LOG_TRACE LOG_STREAM_IMPL(TRACE)
@@ -237,6 +243,6 @@ struct LogMessageVoidify {
 #define LOG_FATAL                                                                 \
     ::lean_web_server::base::LogMessage(::lean_web_server::base::LogLevel::FATAL, \
                                         std::source_location::current())          \
-        .stream()
+        .get_stream()
 
 }  // namespace lean_web_server::base

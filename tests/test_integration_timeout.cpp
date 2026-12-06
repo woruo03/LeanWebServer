@@ -21,13 +21,17 @@
 #include <csignal>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 #include "base/Logger.h"
+#include "http/HttpContext.h"
 #include "http/HttpServer.h"
+#include "net/Accepter.h"
+#include "net/Buffer.h"
 #include "net/EventLoop.h"
 #include "net/TcpConnection.h"
 
@@ -58,19 +62,71 @@ int connect_to_server(uint16_t port) {
     return fd;
 }
 
+/// 严格遵守 One-Loop-Per-Thread 的测试服务托管器：在独立后台线程内构造与销毁 EventLoop/HttpServer
+class ScopedTestServer {
+public:
+    ScopedTestServer(uint16_t port, int io_threads, TimeoutConfig tc = {}) {
+        std::promise<std::pair<EventLoop*, HttpServer*>> ready;
+        auto fut = ready.get_future();
+        thread_ = std::thread([port, io_threads, tc, &ready] {
+            ServerConfig cfg;
+            cfg.port = port;
+            cfg.io_threads = io_threads;
+            cfg.timeout = tc;
+            EventLoop main_loop(static_cast<size_t>(cfg.timeout.timer_wheel_slots));
+            HttpServer server(&main_loop, cfg);
+            server.start();
+            ready.set_value({&main_loop, &server});
+            main_loop.loop();
+            server.stop();
+            server.join();
+        });
+        auto [loop, srv] = fut.get();
+        loop_ = loop;
+        server_ = srv;
+    }
+
+    ~ScopedTestServer() { stop_and_join(); }
+
+    void request_stop(bool also_quit_main = false) {
+        if (stop_requested_.exchange(true)) {
+            return;
+        }
+        loop_->queue_in_loop([srv = server_, loop = loop_, also_quit_main] {
+            srv->stop();
+            if (also_quit_main) {
+                loop->quit();
+            }
+        });
+    }
+
+    void join() {
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    void stop_and_join(bool also_quit_main = false) {
+        request_stop(also_quit_main);
+        join();
+    }
+
+private:
+    EventLoop* loop_{nullptr};
+    HttpServer* server_{nullptr};
+    std::thread thread_;
+    std::atomic<bool> stop_requested_{false};
+};
+
 }  // namespace
 
 // ── K1: 空闲超时检测与关闭 ──
 TEST(IntegrationTimeoutTest, K1_IdleTimeoutClose) {
-    EventLoop main_loop;
     TimeoutConfig tc;
     tc.idle_timeout_sec = 1;  // 1 秒超时以加速单测
     tc.max_lifetime_sec = 10;
 
-    HttpServer server(&main_loop, 19001, 1, tc);
-    server.start();
-
-    std::thread server_thread([&main_loop] { main_loop.loop(); });
+    ScopedTestServer server(19001, 1, tc);
 
     int client_fd = connect_to_server(19001);
     ASSERT_GT(client_fd, 0);
@@ -87,24 +143,16 @@ TEST(IntegrationTimeoutTest, K1_IdleTimeoutClose) {
     EXPECT_LE(elapsed, 2500);
 
     ::close(client_fd);
-    main_loop.run_in_loop([&server, &main_loop] {
-        server.stop();
-        main_loop.quit();
-    });
-    server_thread.join();
+    server.stop_and_join(true);
 }
 
 // ── K2: 活动刷新存活与生命周期上限 (L2) ──
 TEST(IntegrationTimeoutTest, K2_ActivityRefreshAndLifetimeCap) {
-    EventLoop main_loop;
     TimeoutConfig tc;
     tc.idle_timeout_sec = 2;
     tc.max_lifetime_sec = 3;  // 3s 绝对生命周期上限
 
-    HttpServer server(&main_loop, 19002, 1, tc);
-    server.start();
-
-    std::thread server_thread([&main_loop] { main_loop.loop(); });
+    ScopedTestServer server(19002, 1, tc);
 
     int client_fd = connect_to_server(19002);
     ASSERT_GT(client_fd, 0);
@@ -139,24 +187,16 @@ TEST(IntegrationTimeoutTest, K2_ActivityRefreshAndLifetimeCap) {
     EXPECT_LE(elapsed, 4500);
 
     ::close(client_fd);
-    main_loop.run_in_loop([&server, &main_loop] {
-        server.stop();
-        main_loop.quit();
-    });
-    server_thread.join();
+    server.stop_and_join(true);
 }
 
 // ── K3: fd 复用防误杀 ──
 TEST(IntegrationTimeoutTest, K3_FdReuseNoFalseKill) {
-    EventLoop main_loop;
     TimeoutConfig tc;
     tc.idle_timeout_sec = 5;  // 5s 超时，测试 B 不被 1s 内误杀
     tc.max_lifetime_sec = 20;
 
-    HttpServer server(&main_loop, 19003, 1, tc);
-    server.start();
-
-    std::thread server_thread([&main_loop] { main_loop.loop(); });
+    ScopedTestServer server(19003, 1, tc);
 
     // 1. 客户端 A 建连后立刻主动关闭，制造被释放的 fd
     int client_a = connect_to_server(19003);
@@ -181,11 +221,7 @@ TEST(IntegrationTimeoutTest, K3_FdReuseNoFalseKill) {
     }
 
     ::close(client_b);
-    main_loop.run_in_loop([&server, &main_loop] {
-        server.stop();
-        main_loop.quit();
-    });
-    server_thread.join();
+    server.stop_and_join(true);
 }
 
 // ── K4: 关闭连接后无残留定时器 ──
@@ -198,21 +234,17 @@ TEST(IntegrationTimeoutTest, K4_NoResidualTimersAfterClose) {
     conn->force_close();
     conn->connect_destroyed();
 
-    EXPECT_EQ(conn->state(), TcpConnection::State::kDisconnected);
-    EXPECT_EQ(conn->last_slot(), -1);
+    EXPECT_EQ(conn->get_state(), TcpConnection::State::kDisconnected);
+    EXPECT_EQ(conn->get_last_slot(), -1);
 }
 
 // ── K5: Keep-Alive 响应头断言 ──
 TEST(IntegrationTimeoutTest, K5_KeepAliveHeaderMatch) {
-    EventLoop main_loop;
     TimeoutConfig tc;
     tc.idle_timeout_sec = 25;
     tc.max_lifetime_sec = 120;
 
-    HttpServer server(&main_loop, 19005, 1, tc);
-    server.start();
-
-    std::thread server_thread([&main_loop] { main_loop.loop(); });
+    ScopedTestServer server(19005, 1, tc);
 
     int client_fd = connect_to_server(19005);
     ASSERT_GT(client_fd, 0);
@@ -244,20 +276,12 @@ TEST(IntegrationTimeoutTest, K5_KeepAliveHeaderMatch) {
     EXPECT_NE(resp10.find("Connection: close"), std::string::npos);
 
     ::close(client_fd);
-    main_loop.run_in_loop([&server, &main_loop] {
-        server.stop();
-        main_loop.quit();
-    });
-    server_thread.join();
+    server.stop_and_join(true);
 }
 
 // ── K6: 慢客户端细粒度写缓冲不误杀 ──
 TEST(IntegrationTimeoutTest, K6_SlowClientNonFatalWrite) {
-    EventLoop main_loop;
-    HttpServer server(&main_loop, 19006, 1);
-    server.start();
-
-    std::thread server_thread([&main_loop] { main_loop.loop(); });
+    ScopedTestServer server(19006, 1);
 
     int client_fd = connect_to_server(19006);
     ASSERT_GT(client_fd, 0);
@@ -279,20 +303,12 @@ TEST(IntegrationTimeoutTest, K6_SlowClientNonFatalWrite) {
     EXPECT_NE(full_resp.find("<h1>Hello, World!</h1>"), std::string::npos);
 
     ::close(client_fd);
-    main_loop.run_in_loop([&server, &main_loop] {
-        server.stop();
-        main_loop.quit();
-    });
-    server_thread.join();
+    server.stop_and_join(true);
 }
 
 // ── K7: Sub-Reactor 自治连接表断言 ──
 TEST(IntegrationTimeoutTest, K7_SubReactorConnectionAutonomy) {
-    EventLoop main_loop;
-    HttpServer server(&main_loop, 19007, 1);
-    server.start();
-
-    std::thread server_thread([&main_loop] { main_loop.loop(); });
+    ScopedTestServer server(19007, 1);
 
     int client_fd = connect_to_server(19007);
     ASSERT_GT(client_fd, 0);
@@ -309,11 +325,7 @@ TEST(IntegrationTimeoutTest, K7_SubReactorConnectionAutonomy) {
     EXPECT_GT(rn, 0);
 
     ::close(client_fd);
-    main_loop.run_in_loop([&server, &main_loop] {
-        server.stop();
-        main_loop.quit();
-    });
-    server_thread.join();
+    server.stop_and_join(true);
 }
 
 // ── K8: TcpConnection 四态状态机防重入 ──
@@ -321,35 +333,28 @@ TEST(IntegrationTimeoutTest, K8_StateMachineGuard) {
     EventLoop loop;
     auto conn = std::make_shared<TcpConnection>(&loop, -1, 100);
 
-    EXPECT_EQ(conn->state(), TcpConnection::State::kConnecting);
-    EXPECT_FALSE(conn->connected());
+    EXPECT_EQ(conn->get_state(), TcpConnection::State::kConnecting);
+    EXPECT_FALSE(conn->is_connected());
 
     conn->connect_established();
-    EXPECT_EQ(conn->state(), TcpConnection::State::kConnected);
-    EXPECT_TRUE(conn->connected());
+    EXPECT_EQ(conn->get_state(), TcpConnection::State::kConnected);
+    EXPECT_TRUE(conn->is_connected());
 
     conn->shutdown();
     (void)loop.run_after(10ms, [&loop] { loop.quit(); });
     loop.loop();
 
     conn->connect_destroyed();
-    EXPECT_EQ(conn->state(), TcpConnection::State::kDisconnected);
-    EXPECT_FALSE(conn->connected());
+    EXPECT_EQ(conn->get_state(), TcpConnection::State::kDisconnected);
+    EXPECT_FALSE(conn->is_connected());
 }
 
 // ── S3: 空载优雅停机耗时 <= 2s ──
 TEST(IntegrationTimeoutTest, S3_EmptyShutdownWithinLimit) {
-    EventLoop main_loop;
-    HttpServer server(&main_loop, 19008, 2);
-    server.start();
-
-    std::thread server_thread([&main_loop] { main_loop.loop(); });
-    std::this_thread::sleep_for(30ms);
+    ScopedTestServer server(19008, 2);
 
     auto start = std::chrono::steady_clock::now();
-    main_loop.run_in_loop([&server] { server.stop(); });
-
-    server_thread.join();
+    server.stop_and_join();
     auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - start)
                           .count();
@@ -359,11 +364,7 @@ TEST(IntegrationTimeoutTest, S3_EmptyShutdownWithinLimit) {
 
 // ── S1: 端到端五项优雅停机定义 ──
 TEST(IntegrationTimeoutTest, S1_GracefulShutdownEndToEnd) {
-    EventLoop main_loop;
-    HttpServer server(&main_loop, 19009, 2);
-    server.start();
-
-    std::thread server_thread([&main_loop] { main_loop.loop(); });
+    ScopedTestServer server(19009, 2);
 
     int client1 = connect_to_server(19009);
     ASSERT_GT(client1, 0);
@@ -381,7 +382,7 @@ TEST(IntegrationTimeoutTest, S1_GracefulShutdownEndToEnd) {
     EXPECT_NE(std::string(buf.data()).find("200 OK"), std::string::npos);
 
     // 触发停机
-    main_loop.run_in_loop([&server] { server.stop(); });
+    server.request_stop();
 
     // client2 应当收到 EOF (0)，因为服务端开始排空主动关闭
     std::array<char, 128> buf2{};
@@ -391,7 +392,7 @@ TEST(IntegrationTimeoutTest, S1_GracefulShutdownEndToEnd) {
     ::close(client1);
     ::close(client2);
 
-    server_thread.join();
+    server.join();
 }
 
 // ── S2: 信号转接单元（signalfd 在 100ms 内唤醒并处理） ──
@@ -444,12 +445,7 @@ TEST(IntegrationTimeoutTest, S2_SignalFdDelivery) {
 
 // ── S4: 排水宽限：慢客户端收齐已发响应 ──
 TEST(IntegrationTimeoutTest, S4_DrainGracePeriodForSlowClient) {
-    EventLoop main_loop;
-    HttpServer server(&main_loop, 19010, 1);
-    server.start();
-
-    std::thread server_thread([&main_loop] { main_loop.loop(); });
-    std::this_thread::sleep_for(20ms);
+    ScopedTestServer server(19010, 1);
 
     int client = connect_to_server(19010);
     ASSERT_GT(client, 0);
@@ -460,7 +456,7 @@ TEST(IntegrationTimeoutTest, S4_DrainGracePeriodForSlowClient) {
     std::this_thread::sleep_for(10ms);
 
     // 立即发起停止
-    main_loop.run_in_loop([&server] { server.stop(); });
+    server.request_stop();
 
     // 客户端依然能收齐刚才已响应的完整数据
     std::array<char, 2048> buf{};
@@ -478,16 +474,12 @@ TEST(IntegrationTimeoutTest, S4_DrainGracePeriodForSlowClient) {
     EXPECT_NE(resp.find("200 OK"), std::string::npos);
     EXPECT_NE(resp.find("Hello, World!"), std::string::npos);
 
-    server_thread.join();
+    server.join();
 }
 
 // ── K5 (HTTP/1.0): 缺省 Close 响应头与短连接关闭 ──
 TEST(IntegrationTimeoutTest, K5_Http10CloseHeaderAndDisconnect) {
-    EventLoop main_loop;
-    HttpServer server(&main_loop, 19011, 1);
-    server.start();
-
-    std::thread server_thread([&main_loop] { main_loop.loop(); });
+    ScopedTestServer server(19011, 1);
 
     int client = connect_to_server(19011);
     ASSERT_GT(client, 0);
@@ -510,11 +502,7 @@ TEST(IntegrationTimeoutTest, K5_Http10CloseHeaderAndDisconnect) {
     EXPECT_EQ(eof_n, 0);
 
     ::close(client);
-    main_loop.run_in_loop([&server, &main_loop] {
-        server.stop();
-        main_loop.quit();
-    });
-    server_thread.join();
+    server.stop_and_join(true);
 }
 
 // ── K8: 四态多次调用防重入与防析构异常 ──
@@ -523,7 +511,7 @@ TEST(IntegrationTimeoutTest, K8_DoubleCloseSafe) {
     auto conn = std::make_shared<TcpConnection>(&loop, -1, 202);
 
     conn->connect_established();
-    EXPECT_EQ(conn->state(), TcpConnection::State::kConnected);
+    EXPECT_EQ(conn->get_state(), TcpConnection::State::kConnected);
 
     // 多次 force_close 幂等不崩溃
     conn->force_close();
@@ -533,7 +521,7 @@ TEST(IntegrationTimeoutTest, K8_DoubleCloseSafe) {
     conn->connect_destroyed();
     conn->connect_destroyed();
 
-    EXPECT_EQ(conn->state(), TcpConnection::State::kDisconnected);
+    EXPECT_EQ(conn->get_state(), TcpConnection::State::kDisconnected);
 }
 
 // ── S6: 停机时序回归（全部 Sub-Reactor 先于完结日志与 Logger::shutdown 回收落盘） ──
@@ -568,18 +556,8 @@ TEST(IntegrationTimeoutTest, S6_ShutdownOrderAndLogCompleteness) {
 
     constexpr int k_io_threads = 4;
     {
-        EventLoop main_loop;
-        HttpServer server(&main_loop, 19012, k_io_threads);
-        server.start();
-
-        std::thread server_thread([&main_loop] { main_loop.loop(); });
-        std::this_thread::sleep_for(30ms);
-
-        main_loop.run_in_loop([&server] { server.stop(); });
-        server_thread.join();
-
-        server.stop();
-        server.join();
+        ScopedTestServer server(19012, k_io_threads);
+        server.stop_and_join();
     }
 
     LOG_INFO << "Shutdown complete, flushing logs";
@@ -652,4 +630,162 @@ TEST(IntegrationTimeoutTest, S6_ShutdownOrderAndLogCompleteness) {
 
     clear_logs();
     ::rmdir(test_dir.c_str());
+}
+
+// ── H1: HttpContext 安全校验、上限防护与零拷贝增量解析回归 ──
+TEST(IntegrationTimeoutTest, H1_HttpContextHardening) {
+    // 1. Content-Length: 0 后重复 Content-Length 必须拒绝 (400)
+    {
+        Buffer buf;
+        const std::string req =
+            "POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\nhello";
+        buf.append(req.data(), req.size());
+        HttpContext ctx;
+        EXPECT_FALSE(ctx.parse_request(buf));
+        EXPECT_EQ(ctx.get_error_status(), 400);
+    }
+
+    // 2. Transfer-Encoding 返回 501
+    {
+        Buffer buf;
+        const std::string req = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        buf.append(req.data(), req.size());
+        HttpContext ctx;
+        EXPECT_FALSE(ctx.parse_request(buf));
+        EXPECT_EQ(ctx.get_error_status(), 501);
+    }
+
+    // 3. 非法版本号、Header key 含空格拒绝 (400)
+    {
+        Buffer buf;
+        const std::string req = "GET / HTTP/garbage extra\r\n\r\n";
+        buf.append(req.data(), req.size());
+        HttpContext ctx;
+        EXPECT_FALSE(ctx.parse_request(buf));
+        EXPECT_EQ(ctx.get_error_status(), 400);
+    }
+    {
+        Buffer buf;
+        const std::string req = "POST / HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello";
+        buf.append(req.data(), req.size());
+        HttpContext ctx;
+        EXPECT_FALSE(ctx.parse_request(buf));
+        EXPECT_EQ(ctx.get_error_status(), 400);
+    }
+
+    // 4. 超长请求行 (414)、过多头部 (431)、超大 Content-Length (413)
+    {
+        Buffer buf;
+        const std::string req = "GET /" +
+                                std::string(HttpContext::k_max_request_line_bytes + 16, 'a') +
+                                " HTTP/1.1\r\n\r\n";
+        buf.append(req.data(), req.size());
+        HttpContext ctx;
+        EXPECT_FALSE(ctx.parse_request(buf));
+        EXPECT_EQ(ctx.get_error_status(), 414);
+    }
+    {
+        Buffer buf;
+        std::string req = "GET / HTTP/1.1\r\n";
+        for (size_t i = 0; i <= HttpContext::k_max_header_count; ++i) {
+            req += "X-H" + std::to_string(i) + ": v\r\n";
+        }
+        req += "\r\n";
+        buf.append(req.data(), req.size());
+        HttpContext ctx;
+        EXPECT_FALSE(ctx.parse_request(buf));
+        EXPECT_EQ(ctx.get_error_status(), 431);
+    }
+    {
+        Buffer buf;
+        const std::string req = "POST / HTTP/1.1\r\nContent-Length: " +
+                                std::to_string(HttpContext::k_max_body_bytes + 1) + "\r\n\r\n";
+        buf.append(req.data(), req.size());
+        HttpContext ctx;
+        EXPECT_FALSE(ctx.parse_request(buf));
+        EXPECT_EQ(ctx.get_error_status(), 413);
+    }
+
+    // 5. 逗号分隔 Connection 头与跨包拆断 "\r" + "\n" + get_body() 读取
+    {
+        Buffer buf;
+        HttpContext ctx;
+        const std::string part1 = "POST /echo HTTP/1.0\r";
+        const std::string part2 =
+            "\nConnection: upgrade, keep-alive\r\nContent-Length: 5\r\n\r\nhello";
+        buf.append(part1.data(), part1.size());
+        EXPECT_TRUE(ctx.parse_request(buf));
+        EXPECT_EQ(ctx.get_parse_state(), HttpContext::HttpRequestParseState::kExpectRequestLine);
+
+        buf.append(part2.data(), part2.size());
+        EXPECT_TRUE(ctx.parse_request(buf));
+        EXPECT_EQ(ctx.get_parse_state(), HttpContext::HttpRequestParseState::kDone);
+        EXPECT_EQ(ctx.get_method(buf.get_read_ptr()), "POST");
+        EXPECT_EQ(ctx.get_path(buf.get_read_ptr()), "/echo");
+        EXPECT_EQ(ctx.get_body(buf.get_read_ptr()), "hello");
+        EXPECT_TRUE(ctx.is_keep_alive(buf.get_read_ptr()));
+    }
+    {
+        Buffer buf;
+        const std::string req = "GET / HTTP/1.1\r\nConnection: keep-alive, close\r\n\r\n";
+        buf.append(req.data(), req.size());
+        HttpContext ctx;
+        EXPECT_TRUE(ctx.parse_request(buf));
+        EXPECT_FALSE(ctx.is_keep_alive(buf.get_read_ptr()));
+    }
+}
+
+// ── H2: 端到端 501/400 细粒度响应与 kDisconnecting 垃圾洪泛保护 ──
+TEST(IntegrationTimeoutTest, H2_ErrorResponsesAndDisconnectingFlood) {
+    ScopedTestServer server(19013, 1);
+
+    // 1. Transfer-Encoding 返回 501 Not Implemented
+    {
+        int client = connect_to_server(19013);
+        ASSERT_GT(client, 0);
+        const std::string req = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        ASSERT_GT(::write(client, req.data(), req.size()), 0);
+        std::array<char, 512> buf{};
+        const ssize_t n = ::read(client, buf.data(), buf.size() - 1);
+        ASSERT_GT(n, 0);
+        const std::string resp(buf.data(), static_cast<size_t>(n));
+        EXPECT_NE(resp.find("HTTP/1.1 501 Not Implemented"), std::string::npos);
+        EXPECT_NE(resp.find("Connection: close"), std::string::npos);
+        ::close(client);
+    }
+
+    // 2. kDisconnecting 后持续发垃圾（>64KB）应被主动断开而非无限积压
+    {
+        int client = connect_to_server(19013);
+        ASSERT_GT(client, 0);
+        const std::string req = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        ASSERT_GT(::write(client, req.data(), req.size()), 0);
+        std::array<char, 512> buf{};
+        ASSERT_GT(::read(client, buf.data(), buf.size() - 1), 0);
+
+        const std::string junk(32768, 'J');
+        for (int i = 0; i < 4; ++i) {
+            if (::write(client, junk.data(), junk.size()) <= 0) {
+                break;
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        ssize_t eof_n = 0;
+        while ((eof_n = ::read(client, buf.data(), buf.size())) > 0) {
+        }
+        EXPECT_LE(eof_n, 0);
+        ::close(client);
+    }
+
+    server.stop_and_join(true);
+}
+
+// ── A1: Accepter 重复绑定同端口优雅返回 is_valid() == false（不 abort、不静默共享端口） ──
+TEST(IntegrationTimeoutTest, A1_AccepterDuplicateBindReturnsInvalid) {
+    EventLoop loop;
+    Accepter first(&loop, 19014);
+    ASSERT_TRUE(first.is_valid());
+
+    Accepter second(&loop, 19014);
+    EXPECT_FALSE(second.is_valid());
 }

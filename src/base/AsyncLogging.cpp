@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -81,7 +82,7 @@ void AsyncLogging::stop() {
     }
 }
 
-AsyncLogging* AsyncLogging::current_thread_backend() noexcept {
+AsyncLogging* AsyncLogging::get_current_thread_backend() noexcept {
     return t_current_backend;
 }
 
@@ -98,14 +99,24 @@ void AsyncLogging::append(const char* log_line, size_t len) {
     if (log_line == nullptr || len == 0) {
         return;
     }
+    if (len > k_large_buffer_size) [[unlikely]] {
+        len = k_large_buffer_size;
+    }
     std::unique_lock<std::mutex> lock(mutex_);
     if (!running_.load(std::memory_order_acquire)) [[unlikely]] {
         lock.unlock();
         ::fwrite(log_line, 1, len, stderr);
         return;
     }
-    if (current_buffer_->avail() >= len) [[likely]] {
+    if (current_buffer_->get_avail() >= len) [[likely]] {
         current_buffer_->append(log_line, len);
+    } else if (buffers_.size() >= k_log_queue_capacity) [[unlikely]] {
+        // 前端硬上限背压：不再继续分配 4MB 块，直接复用当前满块以保留首块上下文与最新尾块/FATAL
+        (*current_buffer_).reset();
+        current_buffer_->append(log_line, len);
+        ++pending_dropped_;
+        dropped_buffers_.fetch_add(1, std::memory_order_relaxed);
+        cond_.notify_one();
     } else {
         buffers_.push_back(std::move(current_buffer_));
         if (next_buffer_) {
@@ -150,10 +161,11 @@ void AsyncLogging::roll_file() {
         fp_ = nullptr;
     }
 
-    ::mkdir(log_dir_.c_str(), 0755);
+    std::error_code dir_ec;
+    std::filesystem::create_directories(log_dir_, dir_ec);
 
     const Timestamp now = Timestamp::now();
-    const time_t sec = now.seconds();
+    const time_t sec = now.get_seconds();
     struct tm tm_now{};
     if (::localtime_r(&sec, &tm_now) != nullptr) {
         current_year_ = tm_now.tm_year;
@@ -201,19 +213,24 @@ void AsyncLogging::roll_file() {
             const std::string_view name(entry->d_name);
             if (name.size() >= prefix.size() + suffix.size() && name.starts_with(prefix) &&
                 name.ends_with(suffix)) {
-                log_files.push_back(log_dir_ + "/" + std::string(name));
+                std::string full_path = log_dir_ + "/" + std::string(name);
+                if (full_path != filename) {
+                    log_files.push_back(std::move(full_path));
+                }
             }
         }
         ::closedir(dir);
 
-        if (log_files.size() > max_backup_files_) {
+        const size_t max_old_files =
+            (fp_ != nullptr && max_backup_files_ > 0) ? (max_backup_files_ - 1) : max_backup_files_;
+        if (log_files.size() > max_old_files) {
             const size_t suffix_len = suffix.size();
             std::ranges::sort(log_files, [suffix_len](const std::string& a, const std::string& b) {
                 const std::string_view sa(a.data(), a.size() - suffix_len);
                 const std::string_view sb(b.data(), b.size() - suffix_len);
                 return sa < sb;
             });
-            const size_t to_delete = log_files.size() - max_backup_files_;
+            const size_t to_delete = log_files.size() - max_old_files;
             for (size_t i = 0; i < to_delete; ++i) {
                 ::unlink(log_files[i].c_str());
             }
@@ -221,40 +238,31 @@ void AsyncLogging::roll_file() {
     }
 }
 
-void AsyncLogging::write_buffers(BufferPtrVector& buffers) {
-    if (buffers.size() > k_log_queue_capacity) {
-        const size_t dropped = buffers.size() - 2;
-        dropped_buffers_.fetch_add(dropped, std::memory_order_relaxed);
+void AsyncLogging::write_buffers(BufferPtrVector& buffers, size_t dropped_count, bool has_tail) {
+    const size_t queued_count =
+        (dropped_count > 0 && has_tail && !buffers.empty()) ? (buffers.size() - 1) : buffers.size();
 
-        // 保留首块（初始上下文）与末块（最新日志 / Shutdown / FATAL），按时间顺序落盘
-        BufferPtr first = std::move(buffers.front());
-        BufferPtr last = std::move(buffers.back());
-
-        if (first && first->length() > 0) {
-            write_to_file(first->data(), first->length());
+    for (size_t i = 0; i < queued_count; ++i) {
+        const auto& buffer = buffers[i];
+        if (buffer && buffer->get_length() > 0) {
+            write_to_file(buffer->get_data(), buffer->get_length());
         }
+    }
 
+    if (dropped_count > 0) {
         std::array<char, 256> drop_msg{};
-        const int n =
-            std::snprintf(drop_msg.data(), drop_msg.size(),
-                          "\n*** DROPPED %zu LOG BUFFERS DUE TO DISK BACKPRESSURE ***\n", dropped);
+        const int n = std::snprintf(drop_msg.data(), drop_msg.size(),
+                                    "\n*** DROPPED %zu LOG BUFFERS DUE TO DISK BACKPRESSURE ***\n",
+                                    dropped_count);
         if (n > 0) {
             write_to_file(drop_msg.data(), std::min(static_cast<size_t>(n), drop_msg.size() - 1));
         }
-
-        if (last && last->length() > 0) {
-            write_to_file(last->data(), last->length());
-        }
-
-        buffers.clear();
-        buffers.push_back(std::move(first));
-        buffers.push_back(std::move(last));
-        return;
     }
 
-    for (const auto& buffer : buffers) {
-        if (buffer && buffer->length() > 0) {
-            write_to_file(buffer->data(), buffer->length());
+    if (queued_count < buffers.size()) {
+        const auto& tail = buffers.back();
+        if (tail && tail->get_length() > 0) {
+            write_to_file(tail->get_data(), tail->get_length());
         }
     }
 }
@@ -296,6 +304,8 @@ void AsyncLogging::thread_func() {
     buffers_to_write.reserve(16);
 
     while (true) {
+        size_t dropped_in_batch = 0;
+        bool has_tail_buffer = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             if (buffers_.empty() && running_.load(std::memory_order_acquire)) {
@@ -303,23 +313,26 @@ void AsyncLogging::thread_func() {
             }
 
             const bool is_running = running_.load(std::memory_order_acquire);
-            if (!is_running && buffers_.empty() &&
-                (!current_buffer_ || current_buffer_->length() == 0)) {
+            if (!is_running && buffers_.empty() && pending_dropped_ == 0 &&
+                (!current_buffer_ || current_buffer_->get_length() == 0)) {
                 break;
             }
 
-            if (current_buffer_ && current_buffer_->length() > 0) {
+            if (current_buffer_ && current_buffer_->get_length() > 0) {
                 buffers_.push_back(std::move(current_buffer_));
                 current_buffer_ = std::move(new_buffer1);
+                has_tail_buffer = true;
             }
             buffers_to_write.swap(buffers_);
+            dropped_in_batch = pending_dropped_;
+            pending_dropped_ = 0;
             if (!next_buffer_) {
                 next_buffer_ = std::move(new_buffer2);
             }
         }
 
-        if (!buffers_to_write.empty()) {
-            write_buffers(buffers_to_write);
+        if (!buffers_to_write.empty() || dropped_in_batch > 0) {
+            write_buffers(buffers_to_write, dropped_in_batch, has_tail_buffer);
             replenish_buffers(new_buffer1, new_buffer2, buffers_to_write);
         }
 

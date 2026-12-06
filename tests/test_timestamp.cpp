@@ -32,19 +32,19 @@ TEST(BaseTest, B1_NonCopyableConstraint) {
 
 // ── B2: CurrentThread ──
 TEST(BaseTest, B2_CurrentThreadConsistency) {
-    int tid1 = current_thread::tid();
-    int tid2 = current_thread::tid();
+    int tid1 = current_thread::get_tid();
+    int tid2 = current_thread::get_tid();
     EXPECT_EQ(tid1, tid2);
     EXPECT_GT(tid1, 0);
 
-    const char* str = current_thread::tid_string();
-    int len = current_thread::tid_string_length();
+    const char* str = current_thread::get_tid_string();
+    int len = current_thread::get_tid_string_length();
     EXPECT_EQ(len, static_cast<int>(std::strlen(str)));
     EXPECT_EQ(std::stoi(str), tid1);
-    EXPECT_EQ(current_thread::tid_view(), std::string_view(str, static_cast<size_t>(len)));
+    EXPECT_EQ(current_thread::get_tid_view(), std::string_view(str, static_cast<size_t>(len)));
 
     int other_tid = 0;
-    std::thread t([&other_tid] { other_tid = current_thread::tid(); });
+    std::thread t([&other_tid] { other_tid = current_thread::get_tid(); });
     t.join();
     EXPECT_NE(tid1, other_tid);
     EXPECT_GT(other_tid, 0);
@@ -54,13 +54,13 @@ TEST(BaseTest, B2_CurrentThreadConsistency) {
 TEST(TimestampTest, TS1_MicroSecondsConversion) {
     int64_t total_us = 1700000000123456LL;
     Timestamp t(total_us);
-    EXPECT_TRUE(t.valid());
-    EXPECT_EQ(t.micro_seconds_since_epoch(), total_us);
-    EXPECT_EQ(t.seconds(), 1700000000LL);
-    EXPECT_EQ(t.micro_seconds(), 123456LL);
+    EXPECT_TRUE(t.is_valid());
+    EXPECT_EQ(t.get_micro_seconds_since_epoch(), total_us);
+    EXPECT_EQ(t.get_seconds(), 1700000000LL);
+    EXPECT_EQ(t.get_micro_seconds(), 123456LL);
 
-    Timestamp inv = Timestamp::invalid();
-    EXPECT_FALSE(inv.valid());
+    Timestamp inv = Timestamp::get_invalid();
+    EXPECT_FALSE(inv.is_valid());
 }
 
 // ── TS2: add_time 跨秒边界 ──
@@ -68,13 +68,13 @@ TEST(TimestampTest, TS2_AddTimeCrossSecond) {
     int64_t base_us = 1000000999999LL;
     Timestamp t(base_us);
     Timestamp t_next = t.add_time(0.000002);  // +2 us
-    EXPECT_EQ(t_next.micro_seconds_since_epoch(), base_us + 2);
-    EXPECT_EQ(t_next.seconds(), t.seconds() + 1);
-    EXPECT_EQ(t_next.micro_seconds(), 1);
+    EXPECT_EQ(t_next.get_micro_seconds_since_epoch(), base_us + 2);
+    EXPECT_EQ(t_next.get_seconds(), t.get_seconds() + 1);
+    EXPECT_EQ(t_next.get_micro_seconds(), 1);
 
     Timestamp t_prev = t.add_time(-1.0);
-    EXPECT_EQ(t_prev.seconds(), t.seconds() - 1);
-    EXPECT_EQ(t_prev.micro_seconds(), t.micro_seconds());
+    EXPECT_EQ(t_prev.get_seconds(), t.get_seconds() - 1);
+    EXPECT_EQ(t_prev.get_micro_seconds(), t.get_micro_seconds());
 }
 
 // ── TS3: 格式串长度恒 26 与闰日 fixture ──
@@ -141,7 +141,7 @@ TEST(TimestampTest, TS4_OrderOperators) {
 TEST(TimestampTest, TS5_MicroSecondsDiff) {
     Timestamp t1(1000000);  // 1s
     Timestamp t2(3500000);  // 3.5s
-    int64_t diff_us = t2.micro_seconds_since_epoch() - t1.micro_seconds_since_epoch();
+    int64_t diff_us = t2.get_micro_seconds_since_epoch() - t1.get_micro_seconds_since_epoch();
     EXPECT_EQ(diff_us, 2500000LL);
     double diff_sec = static_cast<double>(diff_us) / Timestamp::k_micro_seconds_per_second;
     EXPECT_DOUBLE_EQ(diff_sec, 2.5);

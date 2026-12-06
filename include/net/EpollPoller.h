@@ -13,6 +13,8 @@
 
 #include <vector>
 
+#include "base/NonCopyable.h"
+
 namespace lean_web_server::net {
 
 class Channel;
@@ -27,7 +29,7 @@ class Channel;
  * - 动态自适应事件数组扩容机制；
  * - 内置对 EINTR 信号打断的处理与连续 1000 次致命系统调用故障自杀熔断守卫，防止异常忙轮询自旋。
  */
-class EpollPoller {
+class EpollPoller : base::NonCopyable {
 public:
     EpollPoller();
     ~EpollPoller();

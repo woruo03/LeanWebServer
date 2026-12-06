@@ -39,7 +39,11 @@ size_t normalize_slot_count(size_t slot_count) noexcept {
 TimerWheel::TimerWheel(EventLoop* loop, size_t slot_count)
     : loop_(loop), num_slots_(normalize_slot_count(slot_count)), slots_(num_slots_) {}
 
-TimerWheel::~TimerWheel() = default;
+TimerWheel::~TimerWheel() {
+    if (wheel_timer_id_.is_valid() && loop_ != nullptr) {
+        loop_->cancel(wheel_timer_id_);
+    }
+}
 
 void TimerWheel::start() {
     wheel_timer_id_ = loop_->run_every(std::chrono::seconds{1}, [this] { tick(); });
@@ -49,7 +53,7 @@ void TimerWheel::refresh(TcpConnection* conn) {
     if (conn == nullptr) {
         return;
     }
-    const int timeout = conn->timeout_config().idle_timeout_sec;
+    const int timeout = conn->get_timeout_config().idle_timeout_sec;
     if (timeout <= 0) {
         return;
     }
@@ -60,7 +64,7 @@ void TimerWheel::refresh(TcpConnection* conn) {
     const int target_slot = static_cast<int>((cursor_ + offset) & (num_slots_ - 1));
 
     // 1. 同秒内短路去重：未跨秒前不触碰 shared_ptr/weak_ptr 原子引用计数
-    if (conn->last_slot() == target_slot) {
+    if (conn->get_last_slot() == target_slot) {
         return;
     }
 
@@ -83,7 +87,7 @@ void TimerWheel::tick() {
             continue;
         }
         // 代际验真防误杀：仅当连接的最近槽位与当前游标一致时才说明超时
-        if (conn->last_slot() == static_cast<int>(cursor_)) {
+        if (conn->get_last_slot() == static_cast<int>(cursor_)) {
             conn->timeout_close(TimeoutKind::kIdle);
         }
     }

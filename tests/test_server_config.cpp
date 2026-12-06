@@ -22,7 +22,7 @@ TEST(ServerConfigTest, DefaultValues) {
     ServerConfig cfg;
 
     EXPECT_EQ(cfg.port, 9006);
-    EXPECT_EQ(cfg.io_threads, ServerConfig::default_io_threads());
+    EXPECT_EQ(cfg.io_threads, ServerConfig::get_default_io_threads());
     EXPECT_GT(cfg.io_threads, 0);
     EXPECT_EQ(cfg.timeout.idle_timeout_sec, 30);
     EXPECT_EQ(cfg.timeout.max_lifetime_sec, 120);
@@ -41,7 +41,7 @@ TEST(ServerConfigTest, DefaultValues) {
 }
 
 TEST(ServerConfigTest, DefaultIoThreadsCpuAdaptive) {
-    int threads = ServerConfig::default_io_threads();
+    int threads = ServerConfig::get_default_io_threads();
     unsigned int hc = std::thread::hardware_concurrency();
     if (hc > 1) {
         EXPECT_EQ(threads, static_cast<int>(hc - 1));
@@ -65,6 +65,11 @@ TEST(ServerConfigTest, ValidationBoundary) {
     cfg.io_threads = 1025;
     EXPECT_FALSE(cfg.is_valid(&err));
     cfg.io_threads = 15;
+
+    // 监听队列长度非正数
+    cfg.listen_backlog = 0;
+    EXPECT_FALSE(cfg.is_valid(&err));
+    cfg.listen_backlog = SOMAXCONN;
 
     // 空闲超时非正数
     cfg.timeout.idle_timeout_sec = 0;
@@ -97,6 +102,15 @@ TEST(ServerConfigTest, ValidationBoundary) {
     cfg.shutdown_drain_timeout_sec = -1;
     EXPECT_FALSE(cfg.is_valid(&err));
     cfg.shutdown_drain_timeout_sec = 5;
+
+    // 日志目录与前缀非空
+    cfg.log.log_dir.clear();
+    EXPECT_FALSE(cfg.is_valid(&err));
+    cfg.log.log_dir = "./logs";
+
+    cfg.log.base_name.clear();
+    EXPECT_FALSE(cfg.is_valid(&err));
+    cfg.log.base_name = "lean_web_server";
 
     // 日志切分大小小于 1MB
     cfg.log.roll_size_bytes = 1024;
@@ -263,6 +277,14 @@ TEST(ServerConfigTest, UnknownAndInvalidArguments) {
         argv3.push_back(s.data());
     }
     EXPECT_FALSE(cfg.parse_args(static_cast<int>(argv3.size()), argv3.data(), &help, &err));
+
+    // roll-size 乘法溢出拦截
+    std::vector<std::string> args4 = {"lean_web_server", "-r", "99999999999999"};
+    std::vector<char*> argv4;
+    for (auto& s : args4) {
+        argv4.push_back(s.data());
+    }
+    EXPECT_FALSE(cfg.parse_args(static_cast<int>(argv4.size()), argv4.data(), &help, &err));
 }
 
 TEST(ServerConfigTest, ToStringFormat) {
@@ -270,7 +292,7 @@ TEST(ServerConfigTest, ToStringFormat) {
     std::string s = cfg.to_string();
 
     EXPECT_NE(s.find("port: 9006"), std::string::npos);
-    EXPECT_NE(s.find("io_threads: " + std::to_string(ServerConfig::default_io_threads())),
+    EXPECT_NE(s.find("io_threads: " + std::to_string(ServerConfig::get_default_io_threads())),
               std::string::npos);
     EXPECT_NE(s.find("idle=30s"), std::string::npos);
     EXPECT_NE(s.find("max_lifetime=120s"), std::string::npos);

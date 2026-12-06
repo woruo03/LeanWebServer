@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 
 #include "base/Logger.h"
@@ -19,6 +20,30 @@
 
 namespace lean_web_server::net {
 
+namespace {
+
+constexpr size_t k_max_disconnecting_discard = static_cast<size_t>(64 * 1024);
+
+std::string_view http_error_response(int status) noexcept {
+    switch (status) {
+        case 413:
+            return "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: "
+                   "close\r\n\r\n";
+        case 414:
+            return "HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        case 431:
+            return "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: "
+                   "0\r\nConnection: close\r\n\r\n";
+        case 501:
+            return "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: "
+                   "close\r\n\r\n";
+        default:
+            return "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    }
+}
+
+}  // namespace
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 TcpConnection::TcpConnection(EventLoop* event_loop, int fd, uint64_t conn_id, TimeoutConfig tc)
     : event_loop_(event_loop),
@@ -26,18 +51,20 @@ TcpConnection::TcpConnection(EventLoop* event_loop, int fd, uint64_t conn_id, Ti
       conn_id_(conn_id),
       channel_(std::make_unique<Channel>(event_loop, fd)),
       timeout_config_(tc) {
-    channel_->set_read_callback([this]() { handle_read(); });
-    channel_->set_write_callback([this]() { handle_write(); });
-    channel_->set_error_callback([this]() { handle_error(); });
-    channel_->set_close_callback([this]() { handle_close(); });
+    channel_->set_read_callback([this] { handle_read(); });
+    channel_->set_write_callback([this] { handle_write(); });
+    channel_->set_error_callback([this] { handle_error(); });
+    channel_->set_close_callback([this] { handle_close(); });
 }
 
 TcpConnection::~TcpConnection() {
-    ::close(fd_);
+    if (fd_ >= 0) {
+        ::close(fd_);
+    }
 }
 
 void TcpConnection::connect_established() {
-    if (state() != State::kConnecting) {
+    if (get_state() != State::kConnecting) {
         return;
     }
     set_state(State::kConnected);
@@ -46,13 +73,13 @@ void TcpConnection::connect_established() {
 }
 
 void TcpConnection::connect_destroyed() {
-    if (state() == State::kConnected || state() == State::kDisconnecting) {
+    if (get_state() == State::kConnected || get_state() == State::kDisconnecting) {
         set_state(State::kDisconnected);
-        if (channel_->state() == Channel::State::kAdded) {
+        if (channel_->get_state() == Channel::State::kAdded) {
             channel_->disable_all();
         }
         disarm_timeouts();
-    } else if (state() == State::kConnecting) {
+    } else if (get_state() == State::kConnecting) {
         set_state(State::kDisconnected);
     }
     channel_->remove();
@@ -73,30 +100,30 @@ void TcpConnection::arm_timeouts() {
 }
 
 void TcpConnection::disarm_timeouts() {
-    if (lifetime_timer_id_.valid()) {
+    if (lifetime_timer_id_.is_valid()) {
         event_loop_->cancel(lifetime_timer_id_);
         lifetime_timer_id_ = TimerId{};
+    }
+    if (drain_timer_id_.is_valid()) {
+        event_loop_->cancel(drain_timer_id_);
+        drain_timer_id_ = TimerId{};
     }
     set_last_slot(-1);
 }
 
 void TcpConnection::refresh_idle_timeout() {
-    if (state() != State::kConnected) {
+    if (get_state() != State::kConnected) {
         return;
     }
-    if (auto* wheel = event_loop_->timer_wheel()) {
+    if (auto* wheel = event_loop_->get_timer_wheel()) {
         wheel->refresh(this);
     }
-}
-
-void TcpConnection::update_activity() {
-    refresh_idle_timeout();
 }
 
 bool TcpConnection::read_from_socket() {
     int saved_errno = 0;
     while (true) {
-        int n = input_buffer_.read_fd(fd_, saved_errno);
+        const ssize_t n = input_buffer_.read_fd(fd_, saved_errno);
         if (n == 0) {
             LOG_DEBUG << "TcpConnection::handle_read EOF fd=" << fd_ << " conn_id=" << conn_id_;
             handle_close();
@@ -119,20 +146,48 @@ bool TcpConnection::read_from_socket() {
     return true;
 }
 
+void TcpConnection::drain_discard_socket() {
+    std::array<char, 4096> discard_buf;
+    while (true) {
+        const ssize_t n = ::read(fd_, discard_buf.data(), discard_buf.size());
+        if (n == 0) {
+            handle_close();
+            return;
+        }
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            handle_error();
+            return;
+        }
+        disconnecting_discarded_ += static_cast<size_t>(n);
+        if (disconnecting_discarded_ > k_max_disconnecting_discard) {
+            LOG_WARN << "TcpConnection flood while disconnecting, closing fd=" << fd_
+                     << " conn_id=" << conn_id_;
+            handle_close();
+            return;
+        }
+    }
+}
+
 void TcpConnection::process_http_pipeline() {
-    while (input_buffer_.read_available() > 0) {
-        if (state() != State::kConnected) {
+    while (input_buffer_.get_read_available() > 0) {
+        if (get_state() != State::kConnected) {
             break;
         }
         if (!http_context_.parse_request(input_buffer_)) {
-            send("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-            shutdown();
+            send_in_loop(http_error_response(http_context_.get_error_status()));
+            shutdown_in_loop();
             return;
         }
 
-        if (http_context_.parse_state() == http::HttpContext::HttpRequestParseState::kDone) {
+        if (http_context_.get_parse_state() == http::HttpContext::HttpRequestParseState::kDone) {
             on_http_request();
-            input_buffer_.mark_used(http_context_.checked_bytes());
+            input_buffer_.mark_used(http_context_.get_checked_bytes());
             http_context_.reset();
         } else {
             break;
@@ -141,7 +196,12 @@ void TcpConnection::process_http_pipeline() {
 }
 
 void TcpConnection::handle_read() {
-    if (state() != State::kConnected && state() != State::kDisconnecting) {
+    const State cur = get_state();
+    if (cur == State::kDisconnecting) {
+        drain_discard_socket();
+        return;
+    }
+    if (cur != State::kConnected) {
         return;
     }
 
@@ -153,7 +213,7 @@ void TcpConnection::handle_read() {
 }
 
 void TcpConnection::on_http_request() {
-    bool keep_alive = http_context_.keep_alive(input_buffer_.read_ptr());
+    bool keep_alive = http_context_.is_keep_alive(input_buffer_.get_read_ptr());
 
     std::string body =
         "<html><head><title>LeanWebServer</title></head>"
@@ -179,16 +239,16 @@ void TcpConnection::on_http_request() {
 }
 
 void TcpConnection::handle_write() {
-    if (state() != State::kConnected && state() != State::kDisconnecting) {
+    if (get_state() != State::kConnected && get_state() != State::kDisconnecting) {
         return;
     }
     if (!channel_->is_writing()) {
         return;
     }
 
-    while (output_buffer_.read_available() > 0) {
+    while (output_buffer_.get_read_available() > 0) {
         ssize_t write_byte =
-            ::write(fd_, output_buffer_.read_ptr(), output_buffer_.read_available());
+            ::write(fd_, output_buffer_.get_read_ptr(), output_buffer_.get_read_available());
         if (write_byte < 0) {
             if (errno == EINTR) {
                 continue;
@@ -205,59 +265,55 @@ void TcpConnection::handle_write() {
         refresh_idle_timeout();
     }
 
-    if (output_buffer_.read_available() == 0) {
+    if (output_buffer_.get_read_available() == 0) {
         channel_->disable_write();
-        if (state() == State::kDisconnecting) {
+        if (get_state() == State::kDisconnecting) {
             shutdown_in_loop();
         }
     }
 }
 
 void TcpConnection::send(const std::string& msg) {
-    if (state() != State::kConnected) {
+    if (get_state() != State::kConnected) {
         return;
     }
     if (event_loop_->is_in_loop_thread()) {
         send_in_loop(msg);
     } else {
         auto self = shared_from_this();
-        event_loop_->run_in_loop([self, msg]() { self->send_in_loop(msg); });
+        event_loop_->queue_in_loop([self, msg] { self->send_in_loop(msg); });
     }
 }
 
-void TcpConnection::send_in_loop(const std::string& msg) {
-    if (state() != State::kConnected) {
+void TcpConnection::send_in_loop(std::string_view msg) {
+    if (get_state() != State::kConnected) {
         return;
     }
 
-    ssize_t nwrote = 0;
-    size_t remaining = msg.size();
-    bool fault_error = false;
+    size_t written = 0;
+    if (!channel_->is_writing() && output_buffer_.get_read_available() == 0) {
+        ssize_t nwrote = 0;
+        do {
+            nwrote = ::write(fd_, msg.data(), msg.size());
+        } while (nwrote < 0 && errno == EINTR);
 
-    if (!channel_->is_writing() && output_buffer_.read_available() == 0) {
-        nwrote = ::write(fd_, msg.data(), msg.size());
         if (nwrote >= 0) {
-            remaining = msg.size() - static_cast<size_t>(nwrote);
+            written = static_cast<size_t>(nwrote);
             refresh_idle_timeout();
-        } else {
-            nwrote = 0;
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                if (errno == EPIPE || errno == ECONNRESET) {
-                    fault_error = true;
-                }
-                LOG_ERROR << "TcpConnection::send_in_loop error fd=" << fd_
-                          << " conn_id=" << conn_id_ << " errno=" << errno;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            const int err = errno;
+            LOG_ERROR << "TcpConnection::send_in_loop error fd=" << fd_ << " conn_id=" << conn_id_
+                      << " errno=" << err;
+            if (err == EPIPE || err == ECONNRESET) {
+                handle_error();
+                return;
             }
         }
     }
 
-    if (fault_error) {
-        handle_error();
-        return;
-    }
-
+    const size_t remaining = msg.size() - written;
     if (remaining > 0) {
-        output_buffer_.append(msg.data() + nwrote, remaining);
+        output_buffer_.append(msg.data() + written, remaining);
         if (!channel_->is_writing()) {
             channel_->enable_write();
         }
@@ -269,49 +325,53 @@ void TcpConnection::shutdown() {
         shutdown_in_loop();
     } else {
         auto self = shared_from_this();
-        event_loop_->run_in_loop([self] { self->shutdown_in_loop(); });
+        event_loop_->queue_in_loop([self] { self->shutdown_in_loop(); });
     }
 }
 
 void TcpConnection::shutdown_in_loop() {
-    if (state() == State::kDisconnected) {
+    if (get_state() == State::kDisconnected) {
         return;
     }
-    if (state() == State::kConnected) {
+    if (get_state() == State::kConnected) {
         set_state(State::kDisconnecting);
     }
-    if (output_buffer_.read_available() == 0) {
+    if (output_buffer_.get_read_available() == 0) {
         ::shutdown(fd_, SHUT_WR);
     }
 }
 
-void TcpConnection::force_close() {
+void TcpConnection::force_close(int drain_timeout_sec) {
     if (event_loop_->is_in_loop_thread()) {
-        force_close_in_loop();
+        force_close_in_loop(drain_timeout_sec);
     } else {
         auto self = shared_from_this();
-        event_loop_->run_in_loop([self] { self->force_close_in_loop(); });
+        event_loop_->queue_in_loop(
+            [self, drain_timeout_sec] { self->force_close_in_loop(drain_timeout_sec); });
     }
 }
 
-void TcpConnection::force_close_in_loop() {
-    if (state() == State::kDisconnected) {
+void TcpConnection::force_close_in_loop(int drain_timeout_sec) {
+    if (get_state() == State::kDisconnected) {
         return;
     }
-    if (output_buffer_.read_available() == 0) {
+    if (output_buffer_.get_read_available() == 0 || drain_timeout_sec <= 0) {
         handle_close();
-    } else {
-        set_state(State::kDisconnecting);
+        return;
+    }
+    set_state(State::kDisconnecting);
+    if (!drain_timer_id_.is_valid()) {
         auto guard = weak_from_this();
-        uint64_t id = conn_id_;
-        (void)event_loop_->run_after(std::chrono::seconds(5), [guard, id] {
-            if (auto c = guard.lock()) {
-                // 预留池化复用防护
-                if (c->get_conn_id() == id) {
-                    c->handle_close();
+        const uint64_t id = conn_id_;
+        drain_timer_id_ =
+            event_loop_->run_after(std::chrono::seconds(drain_timeout_sec), [guard, id] {
+                if (auto c = guard.lock()) {
+                    // 预留池化复用防护
+                    if (c->get_conn_id() == id) {
+                        c->handle_close();
+                    }
                 }
-            }
-        });
+            });
     }
 }
 
@@ -322,12 +382,12 @@ void TcpConnection::timeout_close(TimeoutKind kind) {
 }
 
 void TcpConnection::handle_close() {
-    if (state() == State::kDisconnected) {
+    if (get_state() == State::kDisconnected) {
         return;
     }
     set_state(State::kDisconnected);
 
-    if (channel_->state() == Channel::State::kAdded) {
+    if (channel_->get_state() == Channel::State::kAdded) {
         channel_->disable_all();
     }
     disarm_timeouts();

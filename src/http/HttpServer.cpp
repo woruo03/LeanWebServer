@@ -11,6 +11,8 @@
 #include <sys/signalfd.h>
 #include <unistd.h>
 
+#include <cassert>
+#include <cerrno>
 #include <csignal>
 
 #include "base/Logger.h"
@@ -20,7 +22,7 @@ namespace lean_web_server::http {
 
 HttpServer::HttpServer(net::EventLoop* event_loop, const ServerConfig& config)
     : main_loop_(event_loop),
-      accepter_(std::make_unique<net::Accepter>(event_loop, config.port)),
+      accepter_(std::make_unique<net::Accepter>(event_loop, config.port, config.listen_backlog)),
       event_loop_thread_pool_(std::make_unique<net::EventLoopThreadPool>(
           event_loop, config.io_threads, config.timeout.timer_wheel_slots)),
       config_(config) {
@@ -42,17 +44,6 @@ HttpServer::HttpServer(net::EventLoop* event_loop, const ServerConfig& config)
     }
 }
 
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-HttpServer::HttpServer(net::EventLoop* event_loop, uint16_t port, int num_threads,
-                       net::TimeoutConfig timeout_config)
-    : HttpServer(event_loop, [&] {
-          ServerConfig cfg;
-          cfg.port = port;
-          cfg.io_threads = num_threads;
-          cfg.timeout = timeout_config;
-          return cfg;
-      }()) {}
-
 HttpServer::~HttpServer() {
     join();
     if (signal_channel_) {
@@ -72,27 +63,31 @@ void HttpServer::start() {
 }
 
 void HttpServer::stop() {
+    assert(main_loop_->is_in_loop_thread());
     if (stopping_.exchange(true)) {
         return;
     }
     LOG_INFO << "HttpServer::stop() initiated";
     accepter_->stop();
 
-    auto targets = event_loop_thread_pool_->loops();
+    const int drain_timeout = config_.shutdown_drain_timeout_sec;
+    auto targets = event_loop_thread_pool_->get_loops();
     if (targets.empty()) {
-        main_loop_->run_in_loop([main = main_loop_] { main->initiate_graceful_shutdown(); });
+        main_loop_->initiate_graceful_shutdown({}, drain_timeout);
         return;
     }
 
     auto remaining = std::make_shared<std::atomic<size_t>>(targets.size());
     for (auto* loop : targets) {
-        loop->run_in_loop([loop, remaining, main = main_loop_] {
-            loop->initiate_graceful_shutdown([remaining, main] {
-                if (remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    LOG_INFO << "All Sub-Reactors stopped, notifying main_loop to quit";
-                    main->quit();
-                }
-            });
+        loop->run_in_loop([loop, remaining, main = main_loop_, drain_timeout] {
+            loop->initiate_graceful_shutdown(
+                [remaining, main] {
+                    if (remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        LOG_INFO << "All Sub-Reactors stopped, notifying main_loop to quit";
+                        main->quit();
+                    }
+                },
+                drain_timeout);
         });
     }
 }
@@ -117,28 +112,40 @@ void HttpServer::on_new_connection(int sockfd) {
 }
 
 void HttpServer::handle_signal() {
-    struct signalfd_siginfo siginfo{};
-    ssize_t n = ::read(signal_fd_, &siginfo, sizeof(siginfo));
-    if (n != sizeof(siginfo)) {
-        LOG_ERROR << "HttpServer::handle_signal read failed: errno=" << errno;
-        return;
+    while (true) {
+        struct signalfd_siginfo siginfo{};
+        const ssize_t n = ::read(signal_fd_, &siginfo, sizeof(siginfo));
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            LOG_ERROR << "HttpServer::handle_signal read failed: errno=" << errno;
+            return;
+        }
+        if (n != sizeof(siginfo)) {
+            LOG_ERROR << "HttpServer::handle_signal short read: bytes=" << n;
+            return;
+        }
+
+        const int sig = static_cast<int>(siginfo.ssi_signo);
+        LOG_INFO << "HttpServer received signal " << sig;
+
+        if (stopping_.load()) {
+            LOG_WARN << "Second signal received, force exiting immediately!";
+            sigset_t mask;
+            sigemptyset(&mask);
+            sigaddset(&mask, sig);
+            ::pthread_sigmask(SIG_UNBLOCK, &mask, nullptr);
+            ::signal(sig, SIG_DFL);
+            ::raise(sig);
+            return;
+        }
+
+        stop();
     }
-
-    int sig = static_cast<int>(siginfo.ssi_signo);
-    LOG_INFO << "HttpServer received signal " << sig;
-
-    if (stopping_.load()) {
-        LOG_WARN << "Second signal received, force exiting immediately!";
-        sigset_t mask;
-        sigemptyset(&mask);
-        sigaddset(&mask, sig);
-        ::sigprocmask(SIG_UNBLOCK, &mask, nullptr);
-        ::signal(sig, SIG_DFL);
-        ::raise(sig);
-        return;
-    }
-
-    stop();
 }
 
 }  // namespace lean_web_server::http

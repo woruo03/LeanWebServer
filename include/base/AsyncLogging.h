@@ -56,13 +56,13 @@ public:
     void stop();
 
     /// 获取当前线程所属的后端实例指针（仅后端写盘线程内非空，用于 LOG_FATAL 无锁防死锁）
-    [[nodiscard]] static AsyncLogging* current_thread_backend() noexcept;
+    [[nodiscard]] static AsyncLogging* get_current_thread_backend() noexcept;
 
     /// 仅限后端写盘线程自触发 FATAL 时调用：直接写入独占的 fp_ 并刷盘
     void flush_from_backend_thread(const char* log_line, size_t len);
 
     /// 返回累计因背压被丢弃的 4MB 缓冲块数
-    [[nodiscard]] uint64_t dropped_buffers() const noexcept {
+    [[nodiscard]] uint64_t get_dropped_buffers() const noexcept {
         return dropped_buffers_.load(std::memory_order_relaxed);
     }
 
@@ -74,7 +74,7 @@ private:
     void thread_func();
     void roll_file();
     void write_to_file(const char* data, size_t len);
-    void write_buffers(BufferPtrVector& buffers);
+    void write_buffers(BufferPtrVector& buffers, size_t dropped_count, bool has_tail);
     static void replenish_buffers(BufferPtr& new_buffer1, BufferPtr& new_buffer2,
                                   BufferPtrVector& buffers_to_write);
 
@@ -93,6 +93,7 @@ private:
     BufferPtr current_buffer_;
     BufferPtr next_buffer_;
     BufferPtrVector buffers_;
+    size_t pending_dropped_{0};
 
     // 文件落盘与轮转内聚状态（由后端线程严格独占）
     FILE* fp_{nullptr};

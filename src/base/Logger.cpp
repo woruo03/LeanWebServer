@@ -16,7 +16,6 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
-#include <type_traits>
 
 #include "base/AsyncLogging.h"
 #include "base/CurrentThread.h"
@@ -40,18 +39,6 @@ void cache_tid() {
 }  // namespace current_thread
 
 namespace {
-constexpr std::string_view k_digits =
-    "00010203040506070809"
-    "10111213141516171819"
-    "20212223242526272829"
-    "30313233343536373839"
-    "40414243444546474849"
-    "50515253545556575859"
-    "60616263646566676869"
-    "70717273747576777879"
-    "80818283848586878889"
-    "90919293949596979899";
-
 constexpr std::string_view k_truncated_suffix = "...[truncated]\n";
 
 constexpr char level_char(LogLevel level) noexcept {
@@ -87,48 +74,16 @@ void LogStream::append_data(const char* data, size_t len) noexcept {
 
 template <typename T>
 void LogStream::format_integer(T v) {
-    if (buffer_.avail() == 0) [[unlikely]] {
+    if (buffer_.get_avail() == 0) [[unlikely]] {
         truncated_ = true;
         return;
     }
 
     std::array<char, 32> buf;
-    char* p = buf.data() + buf.size();
-    bool negative = false;
-    using UnsignedT = std::make_unsigned_t<T>;
-    UnsignedT u = 0;
-
-    if constexpr (std::is_signed_v<T>) {
-        if (v < 0) {
-            negative = true;
-            u = static_cast<UnsignedT>(0) - static_cast<UnsignedT>(v);
-        } else {
-            u = static_cast<UnsignedT>(v);
-        }
-    } else {
-        u = v;
+    const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), v);
+    if (ec == std::errc{}) {
+        append_data(buf.data(), static_cast<size_t>(ptr - buf.data()));
     }
-
-    while (u >= 100) {
-        const size_t idx = static_cast<size_t>(u % 100) * 2;
-        u /= 100;
-        *--p = k_digits[idx + 1];
-        *--p = k_digits[idx];
-    }
-
-    if (u < 10) {
-        *--p = static_cast<char>('0' + u);
-    } else {
-        const size_t idx = static_cast<size_t>(u) * 2;
-        *--p = k_digits[idx + 1];
-        *--p = k_digits[idx];
-    }
-
-    if (negative) {
-        *--p = '-';
-    }
-
-    append_data(p, static_cast<size_t>((buf.data() + buf.size()) - p));
 }
 
 LogStream& LogStream::operator<<(bool v) {
@@ -182,7 +137,7 @@ LogStream& LogStream::operator<<(float v) {
 }
 
 LogStream& LogStream::operator<<(double v) {
-    if (buffer_.avail() == 0) [[unlikely]] {
+    if (buffer_.get_avail() == 0) [[unlikely]] {
         truncated_ = true;
         return *this;
     }
@@ -220,7 +175,7 @@ LogStream& LogStream::operator<<(const std::string& str) {
 }
 
 LogStream& LogStream::operator<<(const void* p) {
-    if (buffer_.avail() == 0) [[unlikely]] {
+    if (buffer_.get_avail() == 0) [[unlikely]] {
         truncated_ = true;
         return *this;
     }
@@ -236,8 +191,8 @@ LogStream& LogStream::operator<<(const void* p) {
 }
 
 LogStream& LogStream::operator<<(Timestamp ts) {
-    if (buffer_.avail() >= Timestamp::k_formatted_buffer_size) [[likely]] {
-        const size_t n = ts.format_to(buffer_.current(), buffer_.avail(), true);
+    if (buffer_.get_avail() >= Timestamp::k_formatted_buffer_size) [[likely]] {
+        const size_t n = ts.format_to(buffer_.get_current(), buffer_.get_avail(), true);
         buffer_.add(n);
     } else {
         std::array<char, Timestamp::k_formatted_buffer_size> tmp;
@@ -248,7 +203,7 @@ LogStream& LogStream::operator<<(Timestamp ts) {
 }
 
 void LogStream::finish_line() noexcept {
-    if (!truncated_ && buffer_.avail() >= 1) [[likely]] {
+    if (!truncated_ && buffer_.get_avail() >= 1) [[likely]] {
         buffer_.append("\n", 1);
     } else {
         truncated_ = true;
@@ -306,7 +261,7 @@ void Logger::append(const char* log_line, size_t len) {
 void Logger::fatal_flush(const char* log_line, size_t len) {
     // 若由后端写盘线程自触发 FATAL，绕开 lifecycle_mutex_ 与 shared_ptr 析构，防止 AB-BA 与自
     // join 死锁
-    if (auto* current = AsyncLogging::current_thread_backend(); current != nullptr) {
+    if (auto* current = AsyncLogging::get_current_thread_backend(); current != nullptr) {
         current->flush_from_backend_thread(log_line, len);
         return;
     }
@@ -326,13 +281,13 @@ void Logger::fatal_flush(const char* log_line, size_t len) {
 LogMessage::LogMessage(LogLevel level, std::source_location loc) : level_(level) {
     using namespace std::string_view_literals;
     stream_ << Timestamp::now() << " ["sv << level_char(level) << "] [tid "sv
-            << current_thread::tid_view() << "] ["sv << loc.file_name() << ':' << loc.line()
+            << current_thread::get_tid_view() << "] ["sv << loc.file_name() << ':' << loc.line()
             << "] "sv;
 }
 
 LogMessage::~LogMessage() {
     stream_.finish_line();
-    const std::string_view line = stream_.buffer().view();
+    const std::string_view line = stream_.get_buffer().get_view();
 
     if (level_ == LogLevel::FATAL) [[unlikely]] {
         [[maybe_unused]] const ssize_t written = ::write(STDERR_FILENO, line.data(), line.size());

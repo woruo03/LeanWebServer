@@ -336,40 +336,40 @@ TEST(LoggerTest, L7b_FatalFlushesPrecedingContext) {
 TEST(LoggerTest, L8_LogStreamFormatting) {
     LogStream stream;
     stream << true << false << ' ' << -12345 << ' ' << 67890ULL << ' ' << 3.14159;
-    EXPECT_EQ(stream.buffer().view(), "10 -12345 67890 3.14159");
-    EXPECT_FALSE(stream.truncated());
+    EXPECT_EQ(stream.get_buffer().get_view(), "10 -12345 67890 3.14159");
+    EXPECT_FALSE(stream.is_truncated());
 
     stream.reset_buffer();
     int val = 42;
     stream << &val << ' ' << static_cast<const char*>(nullptr);
-    EXPECT_TRUE(stream.buffer().view().starts_with("0x"));
-    EXPECT_TRUE(stream.buffer().view().ends_with(" (null)"));
+    EXPECT_TRUE(stream.get_buffer().get_view().starts_with("0x"));
+    EXPECT_TRUE(stream.get_buffer().get_view().ends_with(" (null)"));
 
     stream.reset_buffer();
     const Timestamp ts = Timestamp::now();
     stream << ts;
-    EXPECT_EQ(stream.buffer().view(), ts.to_formatted_string(true));
+    EXPECT_EQ(stream.get_buffer().get_view(), ts.to_formatted_string(true));
 
     // 极值整数边界验证（INT64_MIN 无符号取反无溢出，UINT64_MAX 完整输出）
     stream.reset_buffer();
     stream << std::numeric_limits<int64_t>::min() << ' ' << std::numeric_limits<uint64_t>::max();
-    EXPECT_EQ(stream.buffer().view(), "-9223372036854775808 18446744073709551615");
+    EXPECT_EQ(stream.get_buffer().get_view(), "-9223372036854775808 18446744073709551615");
 
     // 4095B 精确不截断边界
     stream.reset_buffer();
     stream << std::string(k_small_buffer_size - 1, 'X');
     stream.finish_line();
-    EXPECT_FALSE(stream.truncated());
-    EXPECT_EQ(stream.buffer().length(), k_small_buffer_size);
-    EXPECT_TRUE(stream.buffer().view().ends_with("X\n"));
+    EXPECT_FALSE(stream.is_truncated());
+    EXPECT_EQ(stream.get_buffer().get_length(), k_small_buffer_size);
+    EXPECT_TRUE(stream.get_buffer().get_view().ends_with("X\n"));
 
     // 4096B 写满无 '\n' 空间边界：必须触发截断标记并保留末尾 '\n'
     stream.reset_buffer();
     stream << std::string(k_small_buffer_size, 'Y');
     stream.finish_line();
-    EXPECT_TRUE(stream.truncated());
-    EXPECT_EQ(stream.buffer().length(), k_small_buffer_size);
-    EXPECT_TRUE(stream.buffer().view().ends_with("...[truncated]\n"));
+    EXPECT_TRUE(stream.is_truncated());
+    EXPECT_EQ(stream.get_buffer().get_length(), k_small_buffer_size);
+    EXPECT_TRUE(stream.get_buffer().get_view().ends_with("...[truncated]\n"));
 }
 
 // ── L9: 宏 dangling-else 防护回归测试 ──
@@ -446,7 +446,7 @@ TEST(LoggerTest, L11_ConcurrentAppendAndShutdownSafety) {
         async.append(nullptr, 0);
         async.append("clamped line\n", 13);
         async.stop();
-        EXPECT_EQ(async.dropped_buffers(), 0U);
+        EXPECT_EQ(async.get_dropped_buffers(), 0U);
     }
 
     // 多线程并发写日志期间触发 shutdown()，验证零 UAF / 零竞态
@@ -473,6 +473,38 @@ TEST(LoggerTest, L11_ConcurrentAppendAndShutdownSafety) {
     for (auto& w : workers) {
         w.join();
     }
+
+    clear_test_logs(test_dir);
+    ::rmdir(test_dir.c_str());
+}
+
+// ── L12: 时钟回拨保护（max_backup_files=1 时存在“未来时间戳”旧文件也不得误删当前打开文件） ──
+TEST(LoggerTest, L12_RollFileNeverUnlinksCurrentOnClockSkew) {
+    const std::string test_dir = "./logs_test_l12";
+    ::mkdir(test_dir.c_str(), 0755);
+    clear_test_logs(test_dir);
+
+    // 预置一个字典序大于当前时间的“未来”旧日志
+    const std::string future_file = test_dir + "/test_skew.20991231-235959.99999.log";
+    {
+        std::ofstream ofs(future_file);
+        ofs << "stale future file\n";
+    }
+
+    {
+        AsyncLogging async(test_dir, "test_skew", size_t{64} * 1024, 1, 1);
+        async.start();
+        const std::string line = "clock-skew-intact-line\n";
+        async.append(line.data(), line.size());
+        async.stop();
+    }
+
+    auto files = get_test_log_files(test_dir);
+    ASSERT_EQ(files.size(), 1U);
+    EXPECT_NE(files[0], future_file);
+    auto lines = read_all_lines(files);
+    ASSERT_EQ(lines.size(), 1U);
+    EXPECT_EQ(lines[0], "clock-skew-intact-line");
 
     clear_test_logs(test_dir);
     ::rmdir(test_dir.c_str());

@@ -10,33 +10,30 @@
 
 #include <arpa/inet.h>
 
+#include <algorithm>
 #include <cerrno>
 
 #include "base/Logger.h"
 
 namespace lean_web_server::net {
 
-Accepter::Accepter(EventLoop* event_loop, uint16_t port)
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+Accepter::Accepter(EventLoop* event_loop, uint16_t port, int backlog)
     : listen_fd_(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)),
       accept_channel_(event_loop, listen_fd_) {
     if (listen_fd_ < 0) {
-        LOG_FATAL << "Accepter::socket failed: errno=" << errno;
+        LOG_ERROR << "Accepter::socket failed: errno=" << errno;
         return;
     }
 
     int opt_val = 1;
     int ret = ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt_val, sizeof(opt_val));
     if (ret == -1) {
-        LOG_FATAL << "Accepter::setsockopt SO_REUSEADDR failed: errno=" << errno
+        LOG_ERROR << "Accepter::setsockopt SO_REUSEADDR failed: errno=" << errno
                   << " port=" << port;
         ::close(listen_fd_);
         listen_fd_ = -1;
         return;
-    }
-
-    ret = ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEPORT, &opt_val, sizeof(opt_val));
-    if (ret == -1) {
-        LOG_WARN << "Accepter::setsockopt SO_REUSEPORT failed: errno=" << errno << " port=" << port;
     }
 
     sockaddr_in addr{};
@@ -46,15 +43,15 @@ Accepter::Accepter(EventLoop* event_loop, uint16_t port)
 
     ret = ::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
     if (ret == -1) {
-        LOG_FATAL << "Accepter::bind failed: errno=" << errno << " port=" << port;
+        LOG_ERROR << "Accepter::bind failed: errno=" << errno << " port=" << port;
         ::close(listen_fd_);
         listen_fd_ = -1;
         return;
     }
 
-    ret = ::listen(listen_fd_, SOMAXCONN);
+    ret = ::listen(listen_fd_, std::max(1, backlog));
     if (ret == -1) {
-        LOG_FATAL << "Accepter::listen failed: errno=" << errno << " port=" << port;
+        LOG_ERROR << "Accepter::listen failed: errno=" << errno << " port=" << port;
         ::close(listen_fd_);
         listen_fd_ = -1;
         return;

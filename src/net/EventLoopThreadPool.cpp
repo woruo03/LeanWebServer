@@ -52,7 +52,7 @@ EventLoop* EventLoopThreadPool::get_next_loop() {
     return loop;
 }
 
-std::vector<EventLoop*> EventLoopThreadPool::loops() const {
+std::vector<EventLoop*> EventLoopThreadPool::get_loops() const {
     std::scoped_lock<std::mutex> lock(mutex_);
     std::vector<EventLoop*> result;
     result.reserve(eventLoops_.size());

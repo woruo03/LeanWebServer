@@ -28,11 +28,11 @@ namespace lean_web_server::http {
 struct ServerConfig {
     /// 计算基于当前主机硬件并发核心数的默认 Sub-Reactor IO 线程数（预留 1 核给 Main Reactor，保底
     /// 1）
-    static int default_io_threads() noexcept;
+    static int get_default_io_threads() noexcept;
 
     uint16_t port{9006};  ///< 监听端口（默认 9006）
     /// Sub-Reactor 工作线程数（默认 CPU 核心数 - 1，保底 1）
-    int io_threads{default_io_threads()};
+    int io_threads{get_default_io_threads()};
     int listen_backlog{SOMAXCONN};  ///< TCP 监听队列最大排队长度
 
     net::TimeoutConfig timeout{};  ///< L1 空闲超时 (30s) + L2 绝对生存期 (120s) + 时间轮槽数 (1024)

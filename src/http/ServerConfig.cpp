@@ -12,11 +12,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cstddef>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <thread>
 
@@ -84,13 +86,14 @@ const char* log_level_to_string(base::LogLevel level) {
     return "UNKNOWN";
 }
 
-bool parse_int(const char* str, int* out) {
+template <typename T>
+bool parse_number(const char* str, T* out) {
     if (str == nullptr || str[0] == '\0') {
         return false;
     }
-    size_t len = std::strlen(str);
-    int val = 0;
-    auto [ptr, ec] = std::from_chars(str, str + len, val);
+    const size_t len = std::strlen(str);
+    T val = 0;
+    const auto [ptr, ec] = std::from_chars(str, str + len, val);
     if (ec != std::errc{} || ptr != str + len) {
         return false;
     }
@@ -98,23 +101,28 @@ bool parse_int(const char* str, int* out) {
     return true;
 }
 
-bool parse_ulong(const char* str, unsigned long* out) {
-    if (str == nullptr || str[0] == '\0') {
+std::string safe_arg_str(const char* arg) {
+    return (arg != nullptr) ? std::string(arg) : std::string();
+}
+
+bool is_power_of_two(int val) noexcept {
+    return val > 0 && std::has_single_bit(static_cast<unsigned int>(val));
+}
+
+bool parse_bounded_int(const char* arg, int min_val, int max_val, const char* err_prefix, int& out,
+                       std::string& err) {
+    int val = 0;
+    if (!parse_number(arg, &val) || val < min_val || val > max_val) {
+        err = std::string(err_prefix) + safe_arg_str(arg);
         return false;
     }
-    size_t len = std::strlen(str);
-    unsigned long val = 0;
-    auto [ptr, ec] = std::from_chars(str, str + len, val);
-    if (ec != std::errc{} || ptr != str + len) {
-        return false;
-    }
-    *out = val;
+    out = val;
     return true;
 }
 
 }  // namespace
 
-int ServerConfig::default_io_threads() noexcept {
+int ServerConfig::get_default_io_threads() noexcept {
     unsigned int hc = std::thread::hardware_concurrency();
     return (hc > 1) ? static_cast<int>(hc - 1) : 1;
 }
@@ -133,10 +141,13 @@ bool ServerConfig::is_valid(std::string* error_msg) const {
     if (io_threads < 0 || io_threads > 1024) {
         return fail("io_threads must be between 0 and 1024");
     }
+    if (listen_backlog <= 0) {
+        return fail("listen_backlog must be positive");
+    }
     if (timeout.timer_wheel_slots < 64 || timeout.timer_wheel_slots > 65536) {
         return fail("timer_wheel_slots must be between 64 and 65536");
     }
-    if ((timeout.timer_wheel_slots & (timeout.timer_wheel_slots - 1)) != 0) {
+    if (!is_power_of_two(timeout.timer_wheel_slots)) {
         return fail(
             "timer_wheel_slots must be a power of 2 (e.g. 128, 256, 512, 1024, 2048, 4096)");
     }
@@ -149,6 +160,12 @@ bool ServerConfig::is_valid(std::string* error_msg) const {
     }
     if (shutdown_drain_timeout_sec < 0) {
         return fail("shutdown_drain_timeout_sec cannot be negative");
+    }
+    if (log.log_dir.empty()) {
+        return fail("log_dir cannot be empty");
+    }
+    if (log.base_name.empty()) {
+        return fail("log base_name cannot be empty");
     }
     if (log.roll_size_bytes < static_cast<size_t>(1024 * 1024)) {
         return fail("roll_size_bytes must be at least 1MB (1048576 bytes)");
@@ -181,123 +198,66 @@ std::string ServerConfig::to_string() const {
     return oss.str();
 }
 
-namespace {
-
-bool parse_port_opt(const char* arg, uint16_t& port, std::string& err) {
-    int val = 0;
-    const char* display = (arg != nullptr) ? arg : "null";
-    if (!parse_int(arg, &val) || val <= 0 || val > 65535) {
-        LOG_ERROR << "ServerConfig: invalid port value: " << display;
-        err = "Invalid port range (must be 1-65535): " + std::string((arg != nullptr) ? arg : "");
-        return false;
-    }
-    port = static_cast<uint16_t>(val);
-    return true;
-}
-
-bool parse_threads_opt(const char* arg, int& threads, std::string& err) {
-    int val = 0;
-    const char* display = (arg != nullptr) ? arg : "null";
-    if (!parse_int(arg, &val) || val < 0 || val > 1024) {
-        LOG_ERROR << "ServerConfig: invalid threads count: " << display;
-        err = "Invalid threads count (0-1024): " + std::string((arg != nullptr) ? arg : "");
-        return false;
-    }
-    threads = val;
-    return true;
-}
-
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-bool parse_log_dir_opt(const char* arg, std::string& log_dir, std::string& err) {
-    if (arg == nullptr || arg[0] == '\0') {
-        LOG_ERROR << "ServerConfig: log directory cannot be empty";
-        err = "Log directory cannot be empty";
-        return false;
-    }
-    log_dir = arg;
-    return true;
-}
-
-bool parse_log_level_opt(const char* arg, base::LogLevel& level, std::string& err) {
-    const char* display = (arg != nullptr) ? arg : "null";
-    if (!parse_log_level_string(arg, &level)) {
-        LOG_ERROR << "ServerConfig: invalid log level: " << display;
-        err = "Invalid log level: " + std::string((arg != nullptr) ? arg : "") +
-              " (allowed: trace, debug, info, warn, error, fatal, off)";
-        return false;
-    }
-    return true;
-}
-
-bool parse_idle_timeout_opt(const char* arg, int& timeout_sec, std::string& err) {
-    int val = 0;
-    const char* display = (arg != nullptr) ? arg : "null";
-    if (!parse_int(arg, &val) || val <= 0) {
-        LOG_ERROR << "ServerConfig: invalid idle-timeout: " << display;
-        err = "idle-timeout must be positive: " + std::string((arg != nullptr) ? arg : "");
-        return false;
-    }
-    timeout_sec = val;
-    return true;
-}
-
-bool parse_max_lifetime_opt(const char* arg, int& lifetime_sec, std::string& err) {
-    int val = 0;
-    const char* display = (arg != nullptr) ? arg : "null";
-    if (!parse_int(arg, &val) || val <= 0) {
-        LOG_ERROR << "ServerConfig: invalid max-lifetime: " << display;
-        err = "max-lifetime must be positive: " + std::string((arg != nullptr) ? arg : "");
-        return false;
-    }
-    lifetime_sec = val;
-    return true;
-}
-
-bool parse_wheel_slots_opt(const char* arg, int& slots, std::string& err) {
-    int val = 0;
-    const char* display = (arg != nullptr) ? arg : "null";
-    if (!parse_int(arg, &val) || val < 64 || val > 65536 || (val & (val - 1)) != 0) {
-        LOG_ERROR << "ServerConfig: invalid wheel-slots: " << display;
-        err = "Invalid wheel-slots (must be power of 2 between 64 and 65536): " +
-              std::string((arg != nullptr) ? arg : "");
-        return false;
-    }
-    slots = val;
-    return true;
-}
-
-bool parse_roll_size_opt(const char* arg, size_t& roll_size_bytes, std::string& err) {
-    unsigned long val = 0;
-    const char* display = (arg != nullptr) ? arg : "null";
-    if (!parse_ulong(arg, &val) || val < 1) {
-        LOG_ERROR << "ServerConfig: invalid roll-size: " << display;
-        err = "roll-size must be at least 1 (MB): " + std::string((arg != nullptr) ? arg : "");
-        return false;
-    }
-    roll_size_bytes = static_cast<size_t>(val) * 1024 * 1024;
-    return true;
-}
-
-}  // namespace
-
 bool ServerConfig::parse_option(int opt, const char* arg, bool* help_requested, std::string& err) {
+    int int_val = 0;
     switch (opt) {
         case 'p':
-            return parse_port_opt(arg, port, err);
+            if (!parse_bounded_int(arg, 1, 65535, "Invalid port range (must be 1-65535): ", int_val,
+                                   err)) {
+                return false;
+            }
+            port = static_cast<uint16_t>(int_val);
+            return true;
         case 't':
-            return parse_threads_opt(arg, io_threads, err);
+            return parse_bounded_int(arg, 0, 1024, "Invalid threads count (0-1024): ", io_threads,
+                                     err);
         case 'd':
-            return parse_log_dir_opt(arg, log.log_dir, err);
+            if (arg == nullptr || arg[0] == '\0') {
+                err = "Log directory cannot be empty";
+                return false;
+            }
+            log.log_dir = arg;
+            return true;
         case 'l':
-            return parse_log_level_opt(arg, log.default_level, err);
+            if (arg == nullptr || !parse_log_level_string(arg, &log.default_level)) {
+                err = "Invalid log level: " + safe_arg_str(arg) +
+                      " (allowed: trace, debug, info, warn, error, fatal, off)";
+                return false;
+            }
+            return true;
         case 'i':
-            return parse_idle_timeout_opt(arg, timeout.idle_timeout_sec, err);
+            return parse_bounded_int(arg, 1, std::numeric_limits<int>::max(),
+                                     "idle-timeout must be positive: ", timeout.idle_timeout_sec,
+                                     err);
         case 'm':
-            return parse_max_lifetime_opt(arg, timeout.max_lifetime_sec, err);
+            return parse_bounded_int(arg, 1, std::numeric_limits<int>::max(),
+                                     "max-lifetime must be positive: ", timeout.max_lifetime_sec,
+                                     err);
         case 'w':
-            return parse_wheel_slots_opt(arg, timeout.timer_wheel_slots, err);
-        case 'r':
-            return parse_roll_size_opt(arg, log.roll_size_bytes, err);
+            if (!parse_bounded_int(
+                    arg, 64, 65536,
+                    "Invalid wheel-slots (must be power of 2 between 64 and 65536): ", int_val,
+                    err) ||
+                !is_power_of_two(int_val)) {
+                err = "Invalid wheel-slots (must be power of 2 between 64 and 65536): " +
+                      safe_arg_str(arg);
+                return false;
+            }
+            timeout.timer_wheel_slots = int_val;
+            return true;
+        case 'r': {
+            constexpr size_t k_mib = size_t{1024} * 1024;
+            size_t mb_val = 0;
+            if (!parse_number(arg, &mb_val) || mb_val < 1 ||
+                mb_val > std::numeric_limits<size_t>::max() / k_mib) {
+                err = "roll-size must be between 1 and " +
+                      std::to_string(std::numeric_limits<size_t>::max() / k_mib) +
+                      " (MB): " + safe_arg_str(arg);
+                return false;
+            }
+            log.roll_size_bytes = mb_val * k_mib;
+            return true;
+        }
         case 'h':
             if (help_requested != nullptr) {
                 *help_requested = true;
@@ -308,10 +268,8 @@ bool ServerConfig::parse_option(int opt, const char* arg, bool* help_requested, 
             if (optopt != 0) {
                 err += std::string(" -") + static_cast<char>(optopt);
             }
-            LOG_ERROR << "ServerConfig: " << err;
             return false;
         default:
-            LOG_ERROR << "ServerConfig: unexpected option parsed by getopt: " << opt;
             err = "Unexpected option parsed by getopt";
             return false;
     }
@@ -360,7 +318,6 @@ bool ServerConfig::parse_args(int argc, char* argv[], bool* help_requested,
         std::string err_pos =
             std::string("Unexpected positional argument: ") + argv[optind] +
             " (positional arguments are not supported, please use options like -p <port>)";
-        LOG_ERROR << "ServerConfig: " << err_pos;
         if (error_msg != nullptr) {
             *error_msg = err_pos;
         }
@@ -377,7 +334,7 @@ void ServerConfig::print_usage(const char* prog_name) {
               << "Options:\n"
               << "  -p, --port <port>          Server listen port (1-65535, default: 9006)\n"
               << "  -t, --threads <num>        Number of Sub-Reactor IO threads (default: "
-              << default_io_threads() << " [CPU cores - 1])\n"
+              << get_default_io_threads() << " [CPU cores - 1])\n"
               << "  -d, --log-dir <dir>        Directory to store log files (default: ./logs)\n"
               << "  -l, --log-level <level>    Minimum log level (trace, debug, info, warn, error, "
                  "fatal, off; default: info)\n"

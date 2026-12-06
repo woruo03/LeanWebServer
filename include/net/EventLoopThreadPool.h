@@ -23,12 +23,6 @@ class EventLoop;
 /**
  * @class EventLoopThreadPool
  * @brief Sub-Reactor IO 线程池管理器
- *
- * 核心机制：
- * - 每个工作线程独立运行一个专属于该线程的 EventLoop 实例（One Loop Per Thread）；
- * - start() 使用条件变量同步等待所有 Sub-Reactor 完成初始化启动；
- * - get_next_loop() 通过无锁递增取模实现严格的 Round-Robin 连接均衡轮询调度；
- * - stop() 保证全部 worker 线程通过 join() 安全回收，彻底杜绝线程泄漏与脱垂。
  */
 class EventLoopThreadPool : base::NonCopyable {
 public:
@@ -37,16 +31,12 @@ public:
         : num_threads_(num_threads), baseLoop_(baseLoop), timer_wheel_slots_(timer_wheel_slots) {}
     ~EventLoopThreadPool();
 
-    /// 启动线程池并同步等待所有 Sub-Reactor 启动就绪
     void start();
 
-    /// 轮询获取下一个承接连接的 Sub-Reactor 事件循环
     EventLoop* get_next_loop();
 
-    /// 获取当前存活的 Sub-Reactor 事件循环指针快照（线程安全，用于广播优雅停机排空）
-    [[nodiscard]] std::vector<EventLoop*> loops() const;
+    [[nodiscard]] std::vector<EventLoop*> get_loops() const;
 
-    /// 广播退出并同步 join() 回收所有工作线程（幂等、线程安全）
     void stop();
 
 private:

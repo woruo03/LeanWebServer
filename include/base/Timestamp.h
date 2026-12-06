@@ -36,26 +36,25 @@ public:
     [[nodiscard]] static Timestamp now();
 
     /// 获取非法时间戳哨兵对象
-    [[nodiscard]] static Timestamp invalid() { return {}; }
+    [[nodiscard]] static Timestamp get_invalid() { return {}; }
 
     /// 判断当前时间戳是否有效 (> 0)
-    [[nodiscard]] bool valid() const { return micro_seconds_since_epoch_ > 0; }
+    [[nodiscard]] bool is_valid() const { return micro_seconds_since_epoch_ > 0; }
 
     /// 获取自 Epoch 以来的绝对微秒数
-    [[nodiscard]] int64_t micro_seconds_since_epoch() const { return micro_seconds_since_epoch_; }
+    [[nodiscard]] int64_t get_micro_seconds_since_epoch() const {
+        return micro_seconds_since_epoch_;
+    }
 
     /// 截断获取整秒数
-    [[nodiscard]] time_t seconds() const {
+    [[nodiscard]] time_t get_seconds() const {
         return static_cast<time_t>(micro_seconds_since_epoch_ / k_micro_seconds_per_second);
     }
 
     /// 获取秒后残余的微秒数 [0, 999999]
-    [[nodiscard]] int64_t micro_seconds() const {
+    [[nodiscard]] int64_t get_micro_seconds() const {
         return micro_seconds_since_epoch_ % k_micro_seconds_per_second;
     }
-
-    /// 转换为人类可读的标准时间字符串格式 "yyyy-MM-dd HH:mm:ss.zzzzzz"
-    [[nodiscard]] std::string to_string() const;
 
     /// 零堆分配格式化写入调用方缓冲区（不追加 '\0'），返回实际写入字节数（空间不足返回 0）
     [[nodiscard]] size_t format_to(char* buf, size_t size, bool show_us = true) const noexcept;

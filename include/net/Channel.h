@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <functional>
 
+#include "base/NonCopyable.h"
+
 namespace lean_web_server::net {
 
 class EventLoop;
@@ -24,7 +26,7 @@ class EventLoop;
  * 每个 Channel 严格属于唯一一个 EventLoop，只负责一个文件描述符（fd）的事件分发。
  * 解耦感兴趣的事件（events_）与底层 poller 返回的实际就绪事件（revents_）。
  */
-class Channel {
+class Channel : base::NonCopyable {
 public:
     using EventCallBack = std::function<void()>;
 
@@ -38,10 +40,10 @@ public:
     Channel(EventLoop* loop, int fd) : loop_(loop), fd_(fd) {}
     ~Channel() = default;
 
-    [[nodiscard]] int fd() const { return fd_; }
-    [[nodiscard]] uint32_t events() const { return events_; }
-    [[nodiscard]] uint32_t revents() const { return revents_; }
-    [[nodiscard]] State state() const { return state_; }
+    [[nodiscard]] int get_fd() const { return fd_; }
+    [[nodiscard]] uint32_t get_events() const { return events_; }
+    [[nodiscard]] uint32_t get_revents() const { return revents_; }
+    [[nodiscard]] State get_state() const { return state_; }
     [[nodiscard]] bool is_writing() const { return (events_ & EPOLLOUT) != 0; }
     [[nodiscard]] bool is_reading() const { return (events_ & (EPOLLIN | EPOLLPRI)) != 0; }
 
@@ -52,14 +54,6 @@ public:
     void enable_read() {
         if (!is_reading()) {
             events_ |= (EPOLLIN | EPOLLPRI | EPOLLET);
-            update();
-        }
-    }
-
-    /// 停用读事件监听
-    void disable_read() {
-        if (is_reading()) {
-            events_ &= ~(EPOLLIN | EPOLLPRI | EPOLLET);
             update();
         }
     }

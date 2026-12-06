@@ -22,14 +22,6 @@ class TcpConnection;
 /**
  * @class TimerWheel
  * @brief 基于散列时间轮的长连接滚动空闲检测剔除器
- *
- * 核心机制：
- * - 槽位数默认 1024 槽（构造时自动规整为 2 的幂次），取模优化为位与操作 `& (num_slots_ - 1)`；
- * - 统一向所属 EventLoop 的 TimerQueue 注册 1s 周期任务进行步进驱动（tick）；
- * - 槽位仅保存 `std::weak_ptr<TcpConnection>`，彻底消除定时容器对连接的生命周期侵入；
- * - 零原子计数同秒短路：裸指针入口先比对 `last_slot == target_slot`，仅跨秒入槽时调用
- *   `weak_from_this()`；
- * - 代际验真防误杀：仅当当前轮转游标与连接记录的 `last_slot` 一致时才确认超时并触发剔除。
  */
 class TimerWheel : base::NonCopyable {
 public:
@@ -38,8 +30,7 @@ public:
     explicit TimerWheel(EventLoop* loop, size_t slot_count = k_default_slot_count);
     ~TimerWheel();
 
-    /// 获取时间轮当前总槽位数（保证为 2 的幂次）
-    [[nodiscard]] size_t slot_count() const noexcept { return num_slots_; }
+    [[nodiscard]] size_t get_slot_count() const noexcept { return num_slots_; }
 
     /// 启动时间轮（向所属 loop 注册 1 秒步进任务）
     void start();

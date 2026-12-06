@@ -70,7 +70,7 @@ TimerId TimerQueue::add_timer(Callback cb, TimePoint when, std::chrono::nanoseco
     if (loop_->is_in_loop_thread()) {
         add_timer_in_loop(seq, std::move(cb), when, interval);
     } else {
-        loop_->run_in_loop([this, seq, cb = std::move(cb), when, interval]() mutable {
+        loop_->queue_in_loop([this, seq, cb = std::move(cb), when, interval]() mutable {
             add_timer_in_loop(seq, std::move(cb), when, interval);
         });
     }
@@ -78,14 +78,14 @@ TimerId TimerQueue::add_timer(Callback cb, TimePoint when, std::chrono::nanoseco
 }
 
 void TimerQueue::cancel(TimerId id) {
-    if (!id.valid()) {
+    if (!id.is_valid()) {
         return;
     }
 
     if (loop_->is_in_loop_thread()) {
-        cancel_in_loop(id.sequence());
+        cancel_in_loop(id.get_sequence());
     } else {
-        loop_->run_in_loop([this, seq = id.sequence()] { cancel_in_loop(seq); });
+        loop_->queue_in_loop([this, seq = id.get_sequence()] { cancel_in_loop(seq); });
     }
 }
 
@@ -145,7 +145,7 @@ void TimerQueue::handle_read() {
 
     // 复用周期任务原节点零分配重插；单次或已取消任务从索引表回收
     for (TimerEntry* entry : expired_) {
-        if (entry->repeat() && !entry->canceled) {
+        if (entry->is_repeat() && !entry->canceled) {
             entry->restart(now);
             push_to_heap(entry);
         } else {

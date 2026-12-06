@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -56,17 +57,24 @@ TEST(TimerTest, T1_SingleShotTimer) {
 
 // ── T2: loop 阻塞在 epoll_wait 时由 timerfd 驱动唤醒 ──
 TEST(TimerTest, T2_TimerfdWakesUpLoop) {
-    EventLoop loop;
-    std::thread loop_thread([&loop] { loop.loop(); });
+    std::promise<EventLoop*> loop_promise;
+    auto loop_future = loop_promise.get_future();
 
+    std::thread loop_thread([&loop_promise] {
+        EventLoop loop;
+        loop_promise.set_value(&loop);
+        loop.loop();
+    });
+
+    EventLoop* loop = loop_future.get();
     std::this_thread::sleep_for(20ms);  // 确保 loop 已阻塞于 epoll_wait
 
     std::atomic<bool> fired{false};
     auto start = std::chrono::steady_clock::now();
 
-    (void)loop.run_after(60ms, [&] {
+    (void)loop->run_after(60ms, [&] {
         fired = true;
-        loop.quit();
+        loop->quit();
     });
 
     loop_thread.join();
@@ -194,22 +202,22 @@ TEST(TimerTest, T8_TimerWheelSlotGeneration) {
     tc.idle_timeout_sec = 15;
     auto conn = std::make_shared<TcpConnection>(&loop, -1, 555, tc);
 
-    EXPECT_EQ(conn->last_slot(), -1);
+    EXPECT_EQ(conn->get_last_slot(), -1);
     wheel.refresh(conn);
-    int slot1 = conn->last_slot();
+    int slot1 = conn->get_last_slot();
     EXPECT_GE(slot1, 0);
     EXPECT_LT(slot1, 1024);
 
     // 同一秒内再次 refresh：应当短路去重，槽位不重复插入且保持原值
     wheel.refresh(conn);
-    EXPECT_EQ(conn->last_slot(), slot1);
+    EXPECT_EQ(conn->get_last_slot(), slot1);
 
     // 自定义槽位时间轮验证
     TimerWheel custom_wheel(&loop, 256);
-    EXPECT_EQ(custom_wheel.slot_count(), 256);
+    EXPECT_EQ(custom_wheel.get_slot_count(), 256);
     conn->set_last_slot(-1);
     custom_wheel.refresh(conn);
-    int slot2 = conn->last_slot();
+    int slot2 = conn->get_last_slot();
     EXPECT_GE(slot2, 0);
     EXPECT_LT(slot2, 256);
 }
@@ -246,17 +254,17 @@ TEST(TimerTest, T10_TimerQueueSizeAndLifecycle) {
     EventLoop loop;
     TimerQueue queue(&loop);
 
-    EXPECT_EQ(queue.size_for_debug(), 0);
+    EXPECT_EQ(queue.get_size_for_debug(), 0);
 
     auto id1 = queue.add_timer([] {}, std::chrono::steady_clock::now() + 10s, 0s);
     auto id2 = queue.add_timer([] {}, std::chrono::steady_clock::now() + 20s, 0s);
-    EXPECT_EQ(queue.size_for_debug(), 2);
+    EXPECT_EQ(queue.get_size_for_debug(), 2);
 
     queue.cancel(id1);
-    EXPECT_EQ(queue.size_for_debug(), 1);
+    EXPECT_EQ(queue.get_size_for_debug(), 1);
 
     queue.cancel(id2);
-    EXPECT_EQ(queue.size_for_debug(), 0);
+    EXPECT_EQ(queue.get_size_for_debug(), 0);
 }
 
 // ── T11: TimerId 8 字节紧凑句柄与防 ABA 校验 ──
@@ -264,8 +272,8 @@ TEST(TimerTest, T11_TimerIdCompactAndAbaSafety) {
     static_assert(sizeof(TimerId) == sizeof(uint64_t), "TimerId must be a compact 8-byte handle");
 
     TimerId empty;
-    EXPECT_FALSE(empty.valid());
-    EXPECT_EQ(empty.sequence(), 0U);
+    EXPECT_FALSE(empty.is_valid());
+    EXPECT_EQ(empty.get_sequence(), 0U);
 
     EventLoop loop;
     TimerQueue queue(&loop);
@@ -277,14 +285,14 @@ TEST(TimerTest, T11_TimerIdCompactAndAbaSafety) {
     auto far_future = std::chrono::steady_clock::now() + 60s;
     for (int i = 0; i < k_count; ++i) {
         auto id = queue.add_timer([] {}, far_future, 0s);
-        EXPECT_TRUE(id.valid());
-        EXPECT_GT(id.sequence(), 0U);
+        EXPECT_TRUE(id.is_valid());
+        EXPECT_GT(id.get_sequence(), 0U);
         stale_ids.push_back(id);
     }
     for (auto id : stale_ids) {
         queue.cancel(id);
     }
-    EXPECT_EQ(queue.size_for_debug(), 0U);
+    EXPECT_EQ(queue.get_size_for_debug(), 0U);
 
     // 重新分配同样数量的定时器（促使哈希节点内存复用），再使用旧句柄反复取消
     std::vector<TimerId> live_ids;
@@ -296,12 +304,12 @@ TEST(TimerTest, T11_TimerIdCompactAndAbaSafety) {
         queue.cancel(id);
     }
     // 旧句柄绝不能误删任何新定时器
-    EXPECT_EQ(queue.size_for_debug(), static_cast<size_t>(k_count));
+    EXPECT_EQ(queue.get_size_for_debug(), static_cast<size_t>(k_count));
 
     for (auto id : live_ids) {
         queue.cancel(id);
     }
-    EXPECT_EQ(queue.size_for_debug(), 0U);
+    EXPECT_EQ(queue.get_size_for_debug(), 0U);
 }
 
 // ── T12: 同批次到期任务交叉取消（A 取消同批未执行的 B） ──
@@ -413,13 +421,13 @@ TEST(TimerTest, T15_TimerWheelNonPowerOfTwoAndRawPtrRefresh) {
     EventLoop loop;
 
     TimerWheel w_zero(&loop, 0);
-    EXPECT_EQ(w_zero.slot_count(), TimerWheel::k_default_slot_count);
+    EXPECT_EQ(w_zero.get_slot_count(), TimerWheel::k_default_slot_count);
 
     TimerWheel w_one(&loop, 1);
-    EXPECT_EQ(w_one.slot_count(), 2U);
+    EXPECT_EQ(w_one.get_slot_count(), 2U);
 
     TimerWheel w_non_pow2(&loop, 100);
-    EXPECT_EQ(w_non_pow2.slot_count(), 128U);
+    EXPECT_EQ(w_non_pow2.get_slot_count(), 128U);
 
     TimeoutConfig tc;
     tc.idle_timeout_sec = 20;
@@ -427,11 +435,37 @@ TEST(TimerTest, T15_TimerWheelNonPowerOfTwoAndRawPtrRefresh) {
 
     w_non_pow2.refresh(static_cast<TcpConnection*>(nullptr));
     w_non_pow2.refresh(conn.get());
-    int slot = conn->last_slot();
+    int slot = conn->get_last_slot();
     EXPECT_GE(slot, 0);
     EXPECT_LT(slot, 128);
 
     // 同秒内裸指针再次 refresh 短路返回
     w_non_pow2.refresh(conn.get());
-    EXPECT_EQ(conn->last_slot(), slot);
+    EXPECT_EQ(conn->get_last_slot(), slot);
+}
+
+// ── T16: loop() 启动前调用 quit() 立即退出不死锁 ──
+TEST(TimerTest, T16_PreLoopQuitDoesNotDeadlock) {
+    EventLoop loop;
+    loop.quit();
+
+    auto start = std::chrono::steady_clock::now();
+    loop.loop();
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - start)
+                       .count();
+
+    EXPECT_LE(elapsed, 100);
+}
+
+// ── T17: 独立 TimerWheel 先于 EventLoop 析构时安全注销内部周期定时器 ──
+TEST(TimerTest, T17_TimerWheelDestroyCancelsTimer) {
+    EventLoop loop;
+    {
+        TimerWheel temp_wheel(&loop, 64);
+        temp_wheel.start();
+    }
+    (void)loop.run_after(30ms, [&loop] { loop.quit(); });
+    loop.loop();
+    SUCCEED();
 }

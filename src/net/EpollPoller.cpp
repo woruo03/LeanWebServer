@@ -57,28 +57,50 @@ void EpollPoller::poll(std::vector<Channel*>& active_channels, int timeout) {
 }
 
 void EpollPoller::update_channel(Channel* channel) const {
-    int fd = channel->fd();
-
+    const int fd = channel->get_fd();
     struct epoll_event event{};
     event.data.ptr = channel;
-    event.events = channel->events();
-    if (channel->state() == Channel::State::kNew || channel->state() == Channel::State::kDeleted) {
-        ::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &event);
-        channel->set_state(Channel::State::kAdded);
-    } else {
-        if (channel->events() == 0) {
-            ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, &event);
-            channel->set_state(Channel::State::kDeleted);
-        } else {
-            ::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &event);
+    event.events = channel->get_events();
+
+    if (channel->get_state() == Channel::State::kNew ||
+        channel->get_state() == Channel::State::kDeleted) {
+        if (channel->get_events() == 0) {
+            return;
         }
+        if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &event) == 0) {
+            channel->set_state(Channel::State::kAdded);
+            return;
+        }
+        LOG_ERROR << "EpollPoller::update_channel EPOLL_CTL_ADD failed: fd=" << fd
+                  << " errno=" << errno;
+        return;
+    }
+
+    if (channel->get_events() == 0) {
+        if (::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, &event) == 0 || errno == ENOENT ||
+            errno == EBADF) {
+            channel->set_state(Channel::State::kDeleted);
+            return;
+        }
+        LOG_ERROR << "EpollPoller::update_channel EPOLL_CTL_DEL failed: fd=" << fd
+                  << " errno=" << errno;
+        return;
+    }
+
+    if (::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &event) < 0) {
+        LOG_ERROR << "EpollPoller::update_channel EPOLL_CTL_MOD failed: fd=" << fd
+                  << " errno=" << errno;
     }
 }
 
 void EpollPoller::remove_channel(Channel* channel) const {
-    int fd = channel->fd();
-    if (channel->state() == Channel::State::kAdded) {
-        ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+    const int fd = channel->get_fd();
+    if (channel->get_state() == Channel::State::kAdded) {
+        if (::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr) < 0 && errno != ENOENT &&
+            errno != EBADF) {
+            LOG_ERROR << "EpollPoller::remove_channel EPOLL_CTL_DEL failed: fd=" << fd
+                      << " errno=" << errno;
+        }
     }
     channel->set_state(Channel::State::kNew);
 }

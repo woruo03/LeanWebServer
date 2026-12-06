@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <cassert>
+#include <cerrno>
 
 #include "base/CurrentThread.h"
 #include "base/Logger.h"
@@ -67,10 +68,10 @@ void EventLoop::cancel(TimerId id) {
 }
 
 void EventLoop::loop() {
-    looping_ = true;
-    quit_ = false;
+    assert(is_in_loop_thread());
+    looping_.store(true, std::memory_order_release);
     LOG_INFO << "EventLoop " << static_cast<const void*>(this) << " start looping in thread "
-             << base::current_thread::tid();
+             << base::current_thread::get_tid();
 
     while (!quit_.load(std::memory_order_acquire)) {
         active_channel_.clear();
@@ -80,6 +81,9 @@ void EventLoop::loop() {
         }
         do_pending_functors();
     }
+
+    // 退出前执行残留待处理回调（例如停机窗口内入队的 new_connection，避免泄漏 sockfd）
+    do_pending_functors();
 
     LOG_INFO << "EventLoop " << static_cast<const void*>(this) << " stop looping";
     looping_.store(false, std::memory_order_release);
@@ -151,7 +155,8 @@ void EventLoop::erase_connection(int fd) {
     }
 }
 
-void EventLoop::initiate_graceful_shutdown(Functor on_complete) {
+void EventLoop::initiate_graceful_shutdown(Functor on_complete, int drain_timeout_sec) {
+    assert(is_in_loop_thread());
     draining_ = true;
     on_drain_complete_ = std::move(on_complete);
 
@@ -171,7 +176,7 @@ void EventLoop::initiate_graceful_shutdown(Functor on_complete) {
         conns.push_back(pair.second);
     }
     for (const auto& conn : conns) {
-        conn->force_close();
+        conn->force_close(drain_timeout_sec);
     }
 }
 
@@ -191,10 +196,20 @@ void EventLoop::wakeup() const {
 
 void EventLoop::handle_wakeup() const {
     uint64_t one = 1;
-    ssize_t n = ::read(wakeup_fd_, &one, sizeof(one));
-    if (n != sizeof(one)) {
+    while (true) {
+        const ssize_t n = ::read(wakeup_fd_, &one, sizeof(one));
+        if (n == sizeof(one)) {
+            return;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return;
+        }
         LOG_ERROR << "EventLoop::handle_wakeup() read " << n
                   << " bytes instead of 8, errno=" << errno;
+        return;
     }
 }
 
@@ -203,7 +218,7 @@ void EventLoop::do_pending_functors() {
     calling_pending_functors_ = true;
 
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::scoped_lock lock(mutex_);
         functors.swap(pending_functors_);
     }
 
