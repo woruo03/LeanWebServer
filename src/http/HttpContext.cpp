@@ -56,7 +56,7 @@ void HttpContext::parse_body_state(net::Buffer& buffer, bool& has_more) {
         return;
     }
 
-    body_ = {checked_bytes_, body_length_};
+    body_ = {.offset = checked_bytes_, .length = body_length_};
     parse_state_ = HttpRequestParseState::kDone;
     checked_bytes_ += body_length_;
 }
@@ -103,12 +103,12 @@ bool HttpContext::process_request_line(const char* begin, const char* end) {
         return false;
     }
     std::string_view ver = sv.substr(pos2 + 1);
-    if (ver.rfind("HTTP/", 0) != 0) {  // 版本号必须以 HTTP/ 开头
+    if (!ver.starts_with("HTTP/")) {  // 版本号必须以 HTTP/ 开头
         return false;
     }
-    method_ = {0, pos1};
-    path_ = {pos1 + 1, pos2 - pos1 - 1};
-    version_ = {pos2 + 1, sv.size() - pos2 - 1};
+    method_ = {.offset = 0, .length = pos1};
+    path_ = {.offset = pos1 + 1, .length = pos2 - pos1 - 1};
+    version_ = {.offset = pos2 + 1, .length = sv.size() - pos2 - 1};
     return true;
 }
 
@@ -148,8 +148,9 @@ bool HttpContext::process_headers(const char* begin, const char* end) {
     }
 
     // 将解析后的键值对存储到 headers_ 中
-    headers_.push_back({{key_begin + checked_bytes_, key_end - key_begin},
-                        {value_begin + checked_bytes_, value_end - value_begin}});
+    headers_.push_back(
+        {{.offset = key_begin + checked_bytes_, .length = key_end - key_begin},
+         {.offset = value_begin + checked_bytes_, .length = value_end - value_begin}});
 
     return true;
 }
