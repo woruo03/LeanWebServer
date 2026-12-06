@@ -99,6 +99,7 @@ void AsyncLogging::append(const char* log_line, size_t len) {
     if (log_line == nullptr || len == 0) {
         return;
     }
+
     if (len > k_large_buffer_size) [[unlikely]] {
         len = k_large_buffer_size;
     }
@@ -141,7 +142,7 @@ void AsyncLogging::write_to_file(const char* data, size_t len) {
         const time_t now = ::time(nullptr);
         struct tm tm_now{};
         if (::localtime_r(&now, &tm_now) != nullptr &&
-            (tm_now.tm_yday != current_yday_ || tm_now.tm_year != current_year_)) {
+            (tm_now.tm_yday != current_day_ || tm_now.tm_year != current_year_)) {
             roll_file();
         }
     }
@@ -169,7 +170,7 @@ void AsyncLogging::roll_file() {
     struct tm tm_now{};
     if (::localtime_r(&sec, &tm_now) != nullptr) {
         current_year_ = tm_now.tm_year;
-        current_yday_ = tm_now.tm_yday;
+        current_day_ = tm_now.tm_yday;
     }
     written_bytes_ = 0;
 

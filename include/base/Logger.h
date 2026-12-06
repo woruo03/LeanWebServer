@@ -47,9 +47,6 @@ constexpr size_t k_small_buffer_size = 4096;
  * @class FixedBuffer
  * @brief 栈上/堆上高性能定长内存缓冲区模板
  * @tparam SIZE 缓冲区字节数
- *
- * 刻意不做默认全零初始化，消除每条日志 4KB / 后端每块 4MB 的冗余 memset 开销。
- * 提供常数级 append、截断式 append_truncated、view 与 reset 操作。
  */
 template <size_t SIZE>
 class FixedBuffer : NonCopyable {
@@ -161,32 +158,23 @@ private:
 /**
  * @class Logger
  * @brief 日志系统前端 Meyers 单例门面类
- *
- * 采用 Meyers 单例与 C++20 std::atomic<std::shared_ptr<AsyncLogging>> 保证多线程并发访问与
- * init()/shutdown() 生命周期切换完全线程安全；未初始化或停机后自动安全回退 stderr 输出。
  */
 class Logger : NonCopyable {
 public:
-    /// 获取全局单例实例（线程安全）
     [[nodiscard]] static Logger& get_instance();
 
-    /// 使用指定配置初始化后端异步落盘引擎（幂等、线程安全）
     void init(const LogConfig& cfg);
 
-    /// 关闭日志系统并彻底排空未落盘缓冲区（幂等、线程安全）
     void shutdown();
 
-    /// 动态修改过滤级别
     void set_level(LogLevel level) noexcept { level_.store(level, std::memory_order_relaxed); }
     [[nodiscard]] LogLevel get_level() const noexcept {
         return level_.load(std::memory_order_relaxed);
     }
     [[nodiscard]] bool should_log(LogLevel level) const noexcept { return level >= get_level(); }
 
-    /// 前端提交待落盘日志行至后端
     void append(const char* log_line, size_t len);
 
-    /// 致命日志同步排空路径：追加 FATAL 行并同步排空全部积压缓冲，确保崩溃前上下文不丢
     void fatal_flush(const char* log_line, size_t len);
 
 private:

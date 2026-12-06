@@ -32,13 +32,6 @@ constexpr size_t k_log_queue_capacity = 25;  ///< 背压保护队列最大容量
 /**
  * @class AsyncLogging
  * @brief 高性能异步日志落盘引擎
- *
- * 采用经典的 Double Buffering（双缓冲）技术：
- * - 前端通过 current_buffer_ 快速吸收日志行；满时推入 buffers_ 并与 next_buffer_ 快速置换；
- * - 后端写线程独占 FILE* fp_，周期性（默认 3 秒）或在缓冲区满时被唤醒，通过原子 vector::swap
- *   互换落盘队列；
- * - 提供 25 块背压丢弃保护（防止极端瞬时突发洪峰耗尽进程内存）；
- * - 内置 64KB 用户态缓冲的 ::fwrite_unlocked 高性能顺序写盘与基于大小/跨日的自动轮转清理。
  */
 class AsyncLogging : NonCopyable {
 public:
@@ -102,7 +95,7 @@ private:
     size_t written_bytes_{0};
     time_t last_roll_sec_{0};
     int current_year_{0};
-    int current_yday_{-1};
+    int current_day_{-1};
     uint32_t roll_counter_{0};
     std::atomic<uint64_t> dropped_buffers_{0};
 };

@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black" alt="Linux"/>
   <img src="https://img.shields.io/badge/CMake-3.25%2B-064F8C?logo=cmake&logoColor=white" alt="CMake"/>
   <img src="https://img.shields.io/badge/build-Ninja-brightgreen" alt="Ninja"/>
-  <img src="https://img.shields.io/badge/tests-62%2F62%20passing-brightgreen" alt="Tests"/>
+  <img src="https://img.shields.io/badge/tests-68%2F68%20passing-brightgreen" alt="Tests"/>
   <img src="https://img.shields.io/badge/sanitizers-ASan%20%7C%20UBSan%20clean-success" alt="Sanitizers"/>
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 License"/>
 </p>
@@ -21,42 +21,42 @@
 ### 1. 并发与网络模型
 
 - **Sub-Reactor Share-Nothing**：Main Reactor 只负责 `accept` 并生成全局自增连接 ID，仅将 `(sockfd, conn_id, config)` 投递给目标 IO 线程。连接的创建、注册、读写、超时与析构均在 Sub-Reactor 本地 `unordered_map` 中完成，无集中连接表与跨线程锁争用，也不需要跳回主线程。IO 线程池默认线程数为 $N_{\text{cpu}} - 1$（预留 1 核给 Main Reactor，最少 1 线程）。
-- **边缘触发 I/O 与故障保护**：基于 Linux `epoll` 边缘触发（`EPOLLET`）与非阻塞 I/O，建连时默认启用 `TCP_NODELAY`（禁用 Nagle 算法，避免小包 40ms 延迟抖动）；`Accepter` 通过 `valid()` 检查监听状态，端口绑定失败时立即记录 `LOG_FATAL` 并退出；`EpollPoller` 忽略 `EINTR`，连续出现 1000 次其他错误时记录 `LOG_FATAL` 熔断，防止空转。
-- **非阻塞写与 `EPOLLOUT` 重试**：单次未发完的数据会追加到应用层输出缓冲区，改由 `EPOLLOUT` 事件驱动继续发送，避免误关慢客户端；仅在 `EPIPE`、`ECONNRESET` 等致命错误时关闭连接。
+- **边缘触发 I/O 与故障保护**：基于 Linux `epoll` 边缘触发（`EPOLLET`）与非阻塞 I/O，建连时默认启用 `TCP_NODELAY`（禁用 Nagle 算法，避免小包 40ms 延迟抖动）；`Accepter` 仅启用 `SO_REUSEADDR`（不启用 `SO_REUSEPORT`）并通过 `is_valid()` 检查监听状态，端口绑定失败时记录 `LOG_ERROR`、冲刷日志并以退出码 `10` 确定性退出；`EpollPoller` 仅在 `epoll_ctl` 成功后才变更通道状态，忽略 `EINTR`，连续出现 1000 次其他错误时记录 `LOG_FATAL` 熔断，防止空转。
+- **非阻塞写与半关闭防护**：单次未发完的数据会追加到应用层输出缓冲区，改由 `EPOLLOUT` 事件驱动继续发送（写路径与唤醒路径均重试 `EINTR`），避免误关慢客户端；仅在 `EPIPE`、`ECONNRESET` 等致命错误时关闭连接；进入 `kDisconnecting` 后按栈缓冲丢弃对端继续发送的数据，超过 64KB 洪泛立即关闭连接防止内存膨胀。
 
 ### 2. 双轨定时器系统
 
 - **`TimerQueue`**：基于 Linux `timerfd_create(CLOCK_MONOTONIC)`，不受系统墙钟（NTP 或手工修改）跳变影响。底层以 `unordered_map<uint64_t, TimerEntry>` 就地存储实体并配合 16 字节紧凑 4 叉最小堆维护到期时间，使用纯 8 字节全局唯一序列号 `TimerId` 实现 O(1) 哈希定位与 O(log₄ N) 即时取消（防 ABA），内核 `timerfd` 采用惰性校准使 `cancel()` 零系统调用，并安全支持回调内自取消与同批次交叉取消。
 - **`TimerWheel`**：
-  - 槽位数可配置（构造期自动规整为 2 的幂，默认 1024），取模以位与运算实现；
-  - 向 `EventLoop` 的 `TimerQueue` 注册 1s 周期驱动，支持 O(1) 滚动续期；
-  - 裸指针热路径在同 1 秒内直接短路返回，避免多余的槽位迁移及 `shared_from_this`/`weak_from_this` 原子引用计数开销；
-  - 槽位仅保存 `std::weak_ptr<TcpConnection>`，到期时核对当前游标与连接的 `last_slot`，防止已续期连接被误关；
-  - 连接正常断开时清空槽位标记，`TimerQueue` 中除时间轮自身的 1s 驱动外不残留连接定时器。
+    - 槽位数可配置（构造期自动规整为 2 的幂，默认 1024），取模以位与运算实现；
+    - 向 `EventLoop` 的 `TimerQueue` 注册 1s 周期驱动，支持 O(1) 滚动续期；
+    - 裸指针热路径在同 1 秒内直接短路返回，避免多余的槽位迁移及 `shared_from_this`/`weak_from_this` 原子引用计数开销；
+    - 槽位仅保存 `std::weak_ptr<TcpConnection>`，到期时核对当前游标与连接的 `last_slot`，防止已续期连接被误关；
+    - 连接正常断开时清空槽位标记并同步撤销存活/排空定时器，`TimerWheel` 析构时主动取消自身 1s 周期任务，消除销毁期 UAF，且 `TimerQueue` 中不残留已断开连接的定时器。
 
 ### 3. 连接生命周期、超时与配置
 
 - **四态原子状态机**：连接按 `kConnecting` → `kConnected` → `kDisconnecting` → `kDisconnected` 单向流转，防止同一轮事件中 `EPOLLIN` 与 `EPOLLOUT` 触发重复关闭，以及延迟销毁期的悬空访问。
 - **双层超时**：L1 滚动空闲超时（默认 30s）在每次 HTTP 请求解析完成或数据收发时续期，防范 Slowloris 慢速连接攻击；L2 绝对存活上限（默认 120s）限制单个连接无限占用文件描述符。
-- **HTTP Keep-Alive**：HTTP/1.1 默认返回 `Connection: keep-alive` 与 `Keep-Alive: timeout=30`；HTTP/1.0 默认返回 `Connection: close`，响应发完后触发优雅半关闭。
-- **统一配置**：通过 `ServerConfig` 与 POSIX `getopt_long` 解析命令行选项，无异常并在启动前校验参数边界。
+- **HTTP 解析加固与 Keep-Alive**：`HttpContext` 以增量扫描偏移查找 CRLF 消除慢速流 $O(N^2)$ 重扫，严格校验 RFC token、请求目标与版本号（仅接受 `HTTP/1.0`/`HTTP/1.1`），拒绝重复 `Content-Length`（含 `0`）与未实现的 `Transfer-Encoding`（返回 `501`），强制请求行（8KB，`414`）、头部（64KB / 100 条，`431`）与请求体（1MB，`413`）上限；畸形或超限请求一律返回标准错误报文（含 `Content-Length: 0` 与 `Connection: close`）并半关闭。支持多头与逗号分隔的 `Connection` token 判定（`close` 优先于 `keep-alive`）：HTTP/1.1 默认返回 `Connection: keep-alive` 与 `Keep-Alive: timeout=30`，HTTP/1.0 默认返回 `Connection: close`。
+- **统一配置**：通过 `ServerConfig` 与 POSIX `getopt_long` 解析命令行选项，无异常并在启动前校验全部参数边界（含 `listen_backlog`、`roll-size` 防乘法溢出与空日志路径检查）；`listen_backlog` 与 `shutdown_drain_timeout_sec` 已全链路贯通，嵌套日志目录通过 `std::filesystem::create_directories` 自动创建。
 
 ### 4. 异步日志系统
 
 - **前端单门面与源位置**：Meyers 单例门面（通过 C++20 `std::atomic<std::shared_ptr<AsyncLogging>>` 保障并发读写与生命周期切换安全），提供纯流式单门面宏（`LOG_TRACE`、`LOG_DEBUG`、`LOG_INFO`、`LOG_WARN`、`LOG_ERROR`、`LOG_FATAL`），内置 `LogMessageVoidify` 杜绝 dangling-else 陷阱并保留级别短路求值；借助 `std::source_location` 与编译期 `-ffile-prefix-map` 零开销裁剪为工程相对路径，行头紧凑统一为 `[src/net/EventLoop.cpp:72]`。
-- **零分配热路径与双缓冲背压**：前端使用免冗余清零的 4KB 栈上 `FixedBuffer`、`Timestamp::format_to` 零堆分配微秒格式化、两位数字查表法（`k_digits`）及 `<charconv>` `std::to_chars` 拼装日志行，单行超 4KB 自动截断并强制落尾 `...[truncated]\n` 避免黏行；后端 `AsyncLogging` 维护 4MB 双缓冲交换，队列上限 25 块（100MB），超出时丢弃以防止突发日志引发 OOM。
-- **轮转与崩溃排空**：单文件达到配置阈值（默认 64MB）或跨自然日时自动切分，按 `max_backup_files`（默认 10）自动清理旧日志；未初始化或停机后安全回退输出到 `stderr`；`LOG_FATAL` 触发 `abort()` 前先写 `stderr` 并同步排空全部积压缓冲与当前行，保持 `FILE*` 后端线程独占且崩溃前上下文不丢。
+- **零分配热路径与前端硬上限背压**：前端使用免冗余清零的 4KB 栈上 `FixedBuffer`、`Timestamp::format_to` 零堆分配微秒格式化及 `<charconv>` `std::to_chars` 统一拼装日志行，单行超 4KB 自动截断并强制落尾 `...[truncated]\n` 避免黏行；后端 `AsyncLogging` 维护 4MB 双缓冲交换，前端在队列达到 25 块（100MB）硬上限时直接复用当前块，严格封顶突发内存占用，同时保留已入队上下文、背压丢弃计数告警与最新尾块/FATAL 日志。
+- **轮转与崩溃排空**：单文件达到配置阈值（默认 64MB）或跨自然日时自动切分，按 `max_backup_files`（默认 10）清理旧日志并显式排除当前活跃文件（防止时钟回拨误删正在写入的日志）；未初始化或停机后安全回退输出到 `stderr`；`LOG_FATAL` 触发 `abort()` 前先写 `stderr` 并同步排空全部积压缓冲与当前行，保持 `FILE*` 后端线程独占且崩溃前上下文不丢。
 
 ### 5. 优雅停机（Graceful Shutdown）
 
-- **信号事件化**：进程启动时先调用 `pthread_sigmask(SIG_BLOCK, ...)`，让日志后台线程与工作线程池统一屏蔽 `SIGINT`/`SIGTERM`，再由主事件循环通过 Linux `signalfd` 接收信号，避免传统异步信号处理函数中的不可重入与死锁风险。
+- **信号事件化**：进程启动时先调用 `pthread_sigmask(SIG_BLOCK, ...)`，让日志后台线程与工作线程池统一屏蔽 `SIGINT`/`SIGTERM`，再由主事件循环通过 Linux `signalfd` 接收信号并在 `EPOLLET` 下循环读尽至 `EAGAIN`，避免传统异步信号处理函数中的不可重入与死锁风险。
 - **5 阶段排空流程**：
-  1. `Accepter::stop()` 关闭监听套接字，拒绝新连接；
-  2. 向所有 Sub-Reactor 广播 `initiate_graceful_shutdown()`（`io_threads == 0` 单线程模式直接排空 `main_loop_` 并退出）；
-  3. 各 IO 线程并行对本地连接执行 `force_close()`：无积压数据的立即关闭，有待发数据的切入 `kDisconnecting`，等待写缓冲排空或 5s 宽限期结束；
-  4. 各 Sub-Reactor 排空退出 `loop()` 并落盘 `stop looping` 后才触发完成回调，由最后一个退出循环的 Sub-Reactor（`fetch_sub(1, acq_rel) == 1`）通知 `main_loop` 退出；
-  5. `main_loop` 退出后，在独立作用域内 `join()` 回收全部工作线程并完成对象析构，随后写入末行 `Shutdown complete`、冲刷日志并以退出码 0 结束，保证五阶段日志严格有序且无 `stderr` 泄漏。
-- **二次信号兜底**：排空过程中再次收到中断信号时恢复默认处理并强制退出，避免卡死。
+    1. `Accepter::stop()` 关闭监听套接字，拒绝新连接（`HttpServer::stop()` 断言运行在主循环线程）；
+    2. 向所有 Sub-Reactor 广播 `initiate_graceful_shutdown(..., drain_timeout)`（`io_threads == 0` 单线程模式直接在主循环同步触发排空）；
+    3. 各 IO 线程并行对本地连接执行 `force_close(drain_timeout)`：无积压数据或 `drain_timeout <= 0` 的立即关闭，有待发数据的切入 `kDisconnecting`，等待写缓冲排空或可配置宽限期（`shutdown_drain_timeout_sec`，默认 5s）结束；
+    4. 各 Sub-Reactor 退出主循环后再冲刷一轮残余 `pending_functors_`（关闭停机窗口内刚入队的新连接 `sockfd` 防泄漏），落盘 `stop looping` 后才触发完成回调，由最后一个退出循环的 Sub-Reactor（`fetch_sub(1, acq_rel) == 1`）通知 `main_loop` 退出；
+    5. `main_loop` 退出后，在独立作用域内 `join()` 回收全部工作线程并完成对象析构，随后写入末行 `Shutdown complete`、冲刷日志并以退出码 0 结束，保证五阶段日志严格有序且无 `stderr` 泄漏。
+- **二次信号兜底**：排空过程中再次收到中断信号时调用 `pthread_sigmask(SIG_UNBLOCK, ...)` 恢复默认处理并强制退出，避免卡死。
 
 ---
 
@@ -123,12 +123,12 @@
 
 ## 环境要求
 
-| 项目 | 要求 |
-| :--- | :--- |
-| 操作系统 | Linux（支持 `epoll`、`timerfd`、`signalfd`、`eventfd`） |
-| C++ 编译器 | `clang++`（推荐）或 `g++`，支持 C++20 |
-| 构建系统 | CMake ≥ 3.25，Ninja（推荐）或 Make |
-| 可选依赖 | GoogleTest（未安装时通过 FetchContent 自动拉取） |
+| 项目       | 要求                                                    |
+| :--------- | :------------------------------------------------------ |
+| 操作系统   | Linux（支持 `epoll`、`timerfd`、`signalfd`、`eventfd`） |
+| C++ 编译器 | `clang++`（推荐）或 `g++`，支持 C++20                   |
+| 构建系统   | CMake ≥ 3.25，Ninja（推荐）或 Make                      |
+| 可选依赖   | GoogleTest（未安装时通过 FetchContent 自动拉取）        |
 
 ---
 
@@ -152,7 +152,7 @@ curl --noproxy "*" -i http://127.0.0.1:9008/
 
 ### 2. 运行自动化测试（CTest）
 
-`dev` 预设默认开启测试，运行全部 62 个单元与集成测试：
+`dev` 预设默认开启测试，运行全部 68 个单元与集成测试：
 
 ```bash
 ctest --preset dev --output-on-failure
@@ -209,40 +209,40 @@ perf script | ./FlameGraph/stackcollapse-perf.pl | ./FlameGraph/flamegraph.pl > 
 
 测试环境：Intel Core i7-11700（8 核 16 线程），Linux x86_64，本地回环（`127.0.0.1:9006`）。
 
-| 测试场景 | 测试口径与构建模式 | 实测结果 | 说明 |
-| :--- | :--- | :--- | :--- |
-| HTTP 并发吞吐 | Release，15 IO 线程，`wrk -t8 -c10000 -d30s --latency`，Keep-Alive 固定轻量 HTML 响应 | **565,363 – 617,569 QPS**（三轮均值 **586,574 QPS**） | Avg 8.12–8.88 ms，P99 12.65–18.25 ms，传输 108.37–118.38 MB/s |
-| 异步日志后端吞吐 | Debug（`L_BENCH_Throughput`），4 线程并发 `AsyncLogging::append` 写入 100 万行 96B 日志并落盘 | **5,235,602 – 5,747,126 行/秒**（均值约 553 万行/秒） | 4MB 双缓冲换手，写盘脱离前端锁 |
-| 异步日志端到端吞吐 | Debug（`L_BENCH_EndToEndFrontend`），4 线程并发 `LOG_INFO << ...` 完整格式化并异步落盘 100 万行 | **4,000,000 – 4,255,319 行/秒**（均值约 416 万行/秒） | 零堆分配 `Timestamp::format_to` + 免 4KB 栈清零 + `std::to_chars` |
-| 定时器吞吐 | Debug（`T9_AddCancelThroughput`），单循环 50,000 次 `run_after` + 50,000 次 `cancel` | **约 2,631,578 ops/秒**（Release 随机序 **16.1–17.4M ops/秒**） | `CLOCK_MONOTONIC` `timerfd` + 索引 4 叉最小堆 + 惰性校准 |
-| 优雅停机延迟 | Release，15 IO 线程，完成 HTTP 请求后发送 `SIGTERM` | **1.35 – 1.40 ms**（退出码 0） | 多 Reactor 并行排空，日志完整落盘 `Shutdown complete` |
-| 内存与安全检查 | `ctest --preset asan`（ASan + UBSan） | **62/62 通过** | 无内存泄漏与未定义行为告警 |
+| 测试场景           | 测试口径与构建模式                                                                              | 实测结果                                                        | 说明                                                              |
+| :----------------- | :---------------------------------------------------------------------------------------------- | :-------------------------------------------------------------- | :---------------------------------------------------------------- |
+| HTTP 并发吞吐      | Release，15 IO 线程，`wrk -t8 -c10000 -d30s --latency`，Keep-Alive 固定轻量 HTML 响应           | **565,363 – 617,569 QPS**（三轮均值 **586,574 QPS**）           | Avg 8.12–8.88 ms，P99 12.65–18.25 ms，传输 108.37–118.38 MB/s     |
+| 异步日志后端吞吐   | Debug（`L_BENCH_Throughput`），4 线程并发 `AsyncLogging::append` 写入 100 万行 96B 日志并落盘   | **5,235,602 – 5,747,126 行/秒**（均值约 553 万行/秒）           | 4MB 双缓冲换手，写盘脱离前端锁                                    |
+| 异步日志端到端吞吐 | Debug（`L_BENCH_EndToEndFrontend`），4 线程并发 `LOG_INFO << ...` 完整格式化并异步落盘 100 万行 | **4,000,000 – 4,255,319 行/秒**（均值约 416 万行/秒）           | 零堆分配 `Timestamp::format_to` + 免 4KB 栈清零 + `std::to_chars` |
+| 定时器吞吐         | Debug（`T9_AddCancelThroughput`），单循环 50,000 次 `run_after` + 50,000 次 `cancel`            | **约 2,631,578 ops/秒**（Release 随机序 **16.1–17.4M ops/秒**） | `CLOCK_MONOTONIC` `timerfd` + 索引 4 叉最小堆 + 惰性校准          |
+| 优雅停机延迟       | Release，15 IO 线程，完成 HTTP 请求后发送 `SIGTERM`                                             | **1.35 – 1.40 ms**（退出码 0）                                  | 多 Reactor 并行排空，日志完整落盘 `Shutdown complete`             |
+| 内存与安全检查     | `ctest --preset asan`（ASan + UBSan）                                                           | **68/68 通过**                                                  | 无内存泄漏与未定义行为告警                                        |
 
 ### `wrk` 10,000 并发长连接三轮实测明细
 
 命令：`wrk -t8 -c10000 -d30s --latency http://127.0.0.1:9006/`
 
-| 轮次 | 总请求数（30s） | QPS | Avg 延迟 | P50 | P90 | P99 | Transfer/sec |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 第 1 轮 | 18,585,869 | **617,568.62** | 8.12 ms | 8.01 ms | 9.39 ms | 12.65 ms | 118.38 MB/s |
-| 第 2 轮 | 17,018,416 | **565,362.77** | 8.88 ms | 8.89 ms | 9.92 ms | 16.84 ms | 108.37 MB/s |
-| 第 3 轮 | 17,352,170 | **576,789.85** | 8.73 ms | 8.66 ms | 10.45 ms | 18.25 ms | 110.56 MB/s |
+| 轮次    | 总请求数（30s） |            QPS | Avg 延迟 |     P50 |      P90 |      P99 | Transfer/sec |
+| :------ | --------------: | -------------: | -------: | ------: | -------: | -------: | -----------: |
+| 第 1 轮 |      18,585,869 | **617,568.62** |  8.12 ms | 8.01 ms |  9.39 ms | 12.65 ms |  118.38 MB/s |
+| 第 2 轮 |      17,018,416 | **565,362.77** |  8.88 ms | 8.89 ms |  9.92 ms | 16.84 ms |  108.37 MB/s |
+| 第 3 轮 |      17,352,170 | **576,789.85** |  8.73 ms | 8.66 ms | 10.45 ms | 18.25 ms |  110.56 MB/s |
 
 ---
 
 ## 构建选项速查
 
-| 选项 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `LEAN_WEB_SERVER_BUILD_APPS` | 顶层 `ON` | 构建可执行程序（`lean_web_server`） |
-| `LEAN_WEB_SERVER_BUILD_TESTS` | 顶层 `ON`，`dev` 中 `ON` | 构建 GoogleTest 单元与集成测试套件 |
-| `LEAN_WEB_SERVER_ENABLE_WARNINGS` | `ON` | 启用编译器告警（`-Wall -Wextra ...`） |
-| `LEAN_WEB_SERVER_WARNINGS_AS_ERRORS` | `OFF` | 将告警视为编译错误（`-Werror`） |
-| `LEAN_WEB_SERVER_ENABLE_SANITIZERS` | `OFF` | 启用 ASan（地址检查）与 UBSan（未定义行为检查） |
-| `LEAN_WEB_SERVER_ENABLE_PROFILING` | `OFF` | 启用性能剖析选项（保留帧指针与调试符号） |
-| `LEAN_WEB_SERVER_ENABLE_CLANG_TIDY` | `OFF` | 编译期执行 Clang-Tidy 静态分析 |
-| `LEAN_WEB_SERVER_ENABLE_CCACHE` | 顶层 `ON` | 启用 ccache 编译缓存（系统已安装时生效） |
-| `LEAN_WEB_SERVER_INSTALL` | 顶层 `ON` | 启用可执行文件最小化安装规则 |
+| 选项                                 | 默认值                   | 说明                                            |
+| :----------------------------------- | :----------------------- | :---------------------------------------------- |
+| `LEAN_WEB_SERVER_BUILD_APPS`         | 顶层 `ON`                | 构建可执行程序（`lean_web_server`）             |
+| `LEAN_WEB_SERVER_BUILD_TESTS`        | 顶层 `ON`，`dev` 中 `ON` | 构建 GoogleTest 单元与集成测试套件              |
+| `LEAN_WEB_SERVER_ENABLE_WARNINGS`    | `ON`                     | 启用编译器告警（`-Wall -Wextra ...`）           |
+| `LEAN_WEB_SERVER_WARNINGS_AS_ERRORS` | `OFF`                    | 将告警视为编译错误（`-Werror`）                 |
+| `LEAN_WEB_SERVER_ENABLE_SANITIZERS`  | `OFF`                    | 启用 ASan（地址检查）与 UBSan（未定义行为检查） |
+| `LEAN_WEB_SERVER_ENABLE_PROFILING`   | `OFF`                    | 启用性能剖析选项（保留帧指针与调试符号）        |
+| `LEAN_WEB_SERVER_ENABLE_CLANG_TIDY`  | `OFF`                    | 编译期执行 Clang-Tidy 静态分析                  |
+| `LEAN_WEB_SERVER_ENABLE_CCACHE`      | 顶层 `ON`                | 启用 ccache 编译缓存（系统已安装时生效）        |
+| `LEAN_WEB_SERVER_INSTALL`            | 顶层 `ON`                | 启用可执行文件最小化安装规则                    |
 
 ---
 
